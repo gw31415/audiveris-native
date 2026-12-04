@@ -15,7 +15,16 @@ as context. Writes to --out:
   systems.json      [{index, page, image, abc}] the same, in one file
   draft.abc         the merged ABC of the whole piece (LEGATO's native output)
   draft.musicxml    the same converted with the checkout's utils/abc2xml.py
-                    (absent if the conversion fails; see abc2xml.log)
+  draft.repaired.abc  only when draft.abc had to be repaired before it would convert
+                    (text lines in the header, an unbalanced %%score line or one naming
+                    undefined voices); draft.abc itself is left as LEGATO wrote it
+  abc2xml.log       the converter's messages, and the parse error when it failed
+
+To convert an ABC again after fixing it by hand (no model needed):
+
+    python legato_draft.py --repo ~/legato --from-abc work/legato/draft.abc [--out work/legato]
+
+Exits non-zero when no draft.musicxml could be made.
 """
 import argparse
 import json
@@ -59,7 +68,7 @@ def musicxml_systems(path):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("pages", nargs="+", help="page images in order, or one PDF")
+    ap.add_argument("pages", nargs="*", help="page images in order, or one PDF")
     ap.add_argument("--repo", default=os.environ.get("LEGATO_REPO"),
                     help="the LEGATO code checkout (default: $LEGATO_REPO)")
     ap.add_argument("--model", default=os.environ.get("LEGATO_MODEL", "guang-yang/legato-2"),
@@ -68,9 +77,18 @@ def main():
     ap.add_argument("--dpi", type=int, default=300, help="resolution for rendering a PDF")
     ap.add_argument("--beam", type=int, default=1, help="beam size (1 = greedy, the fastest)")
     ap.add_argument("--device", default="cpu", help="cpu (also on Apple silicon) or cuda")
+    ap.add_argument("--from-abc", metavar="ABC", help="only convert this ABC (e.g. a hand-fixed draft.abc) "
+                    "to --out/draft.musicxml; no model is loaded and no page is given")
     a = ap.parse_args()
     if not a.repo or not os.path.isdir(os.path.join(a.repo, "legato")):
         sys.exit("give --repo (or LEGATO_REPO): the directory of the LEGATO checkout")
+    if a.from_abc:
+        if a.pages:
+            sys.exit("--from-abc takes no page images")
+        os.makedirs(a.out, exist_ok=True)
+        return convert(a.repo, a.from_abc, a.out)
+    if not a.pages:
+        sys.exit("give the page images (or one PDF)")
     sys.path.insert(0, os.path.abspath(a.repo))
     from legato.pipeline import Legato2
 
@@ -109,26 +127,167 @@ def main():
     abc_path = os.path.join(a.out, "draft.abc")
     with open(abc_path, "w", encoding="utf-8") as f:
         f.write(merged)
+    return convert(a.repo, abc_path, a.out, len(segs))
 
-    r = subprocess.run([sys.executable, os.path.join(a.repo, "utils", "abc2xml.py"), abc_path, "-o", a.out],
-                       capture_output=True, text=True)
-    with open(os.path.join(a.out, "abc2xml.log"), "w", encoding="utf-8") as f:
-        f.write(r.stdout + r.stderr)
-    xml = os.path.join(a.out, "draft.xml")
-    if not os.path.exists(xml):
-        print("abc2xml failed (see abc2xml.log); proofread from draft.abc / systems/NNN.abc", file=sys.stderr)
-        return 1
-    out = os.path.join(a.out, "draft.musicxml")
-    os.replace(xml, out)
+
+# ---------------------------------------------------------------- ABC -> MusicXML
+
+FIELD_RE = re.compile(r"^(?:[A-Za-z+]:|%|\[[A-Za-z]:)")
+
+
+def clean_header(text):
+    """Comment out the lines of the tune header (up to the first K:) that are
+    neither fields nor comments, e.g. a part name LEGATO wrote as ":Violine I",
+    which abc2xml would otherwise read as music. Returns (text, [removed lines])."""
+    lines = text.split("\n")
+    removed = []
+    for i, line in enumerate(lines):
+        if line.startswith("K:"):
+            break
+        if line.strip() and not FIELD_RE.match(line):
+            removed.append(line)
+            lines[i] = "% removed by legato_draft (not an ABC field): " + line
+    return "\n".join(lines), removed
+
+
+def repair_score_line(text):
+    """Rewrite the %%score (or %%staves) line so that its brackets balance and it
+    names only voices that have a V: line. Returns (text, old line, new line) or
+    (text, None, None) when there is nothing to change."""
+    m = re.search(r"^%%(score|staves)\b(.*)$", text, re.M)
+    if not m:
+        return text, None, None
+    defined = set(re.findall(r"^V:\s*(\w+)", text, re.M))
+    tokens = re.findall(r"\{\*|[()\[\]{}|]|\w+", m.group(2))
+    # what may contain what in abc2xml's grammar: [ ] holds anything, { } holds
+    # voices, ( ) groups and |, ( ) holds voices and |
+    level = {"[": 3, "{": 2, "{*": 2, "(": 1}
+    close = {"[": "]", "{": "}", "{*": "}", "(": ")"}
+    out, stack = [], []
+    for tok in tokens:
+        if tok in level:
+            while stack and (level[stack[-1]] < level[tok] or stack[-1] == tok == "("):
+                out.append(close[stack.pop()])
+            out.append(tok)
+            stack.append(tok)
+        elif tok in (")", "}", "]"):
+            if any(close[s] == tok for s in stack):
+                while stack and close[stack[-1]] != tok:
+                    out.append(close[stack.pop()])
+                out.append(close[stack.pop()])
+            # a closing bracket with no opening one is dropped
+        elif tok == "|":
+            out.append(tok)
+        elif tok in defined:
+            out.append(tok)
+    while stack:
+        out.append(close[stack.pop()])
+    # drop groups left empty (or holding only |) and | next to a bracket
+    s = " ".join(out)
+    while True:
+        new = re.sub(r"(\{\*|[({\[])(?:\s*\|)*\s*(?:\|\s*)*[)}\]]", "", s)
+        new = re.sub(r"([({\[])\s*\|", r"\1", new)
+        new = re.sub(r"\|\s*([)}\]])", r"\1", new)
+        new = re.sub(r"\s+", " ", new).strip()
+        if new == s:
+            break
+        s = new
+    old_line = m.group(0)
+    # nothing left: drop the line (abc2xml then puts every voice on its own staff)
+    new_line = f"%%{m.group(1)} {s}" if s else "% removed by legato_draft (no defined voices): " + old_line
+    if new_line.split() == old_line.split():
+        return text, None, None
+    return text[:m.start()] + new_line + text[m.end():], old_line, new_line
+
+
+def parse_error(repo, abc_text):
+    """The parse error abc2xml hit (its getXmlDocs swallows it), or None."""
+    import warnings
+    sys.path.insert(0, os.path.join(os.path.abspath(repo), "utils"))
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            import abc2xml
+            from pyparsing import ParseException
+            fragments = re.split(r"^\s*X:", abc_text, flags=re.M)
+            tune = "X:" + fragments[1] if len(fragments) > 1 else abc_text
+            try:
+                abc2xml.mxm.parse(tune, False, False, False)
+            except ParseException as e:
+                msg = e.msg if len(e.msg) < 120 else e.msg[:120] + "..."
+                return f"{msg} at line {e.lineno}, column {e.col}: {e.line.strip()}"
+            except Exception as e:  # noqa: BLE001 - report whatever stopped it
+                return f"{type(e).__name__}: {e}"
+    except ImportError as e:
+        return f"(could not load abc2xml to find the error: {e})"
+    finally:
+        sys.path.pop(0)
+    return None
+
+
+def run_abc2xml(repo, abc_path, out_dir, log):
+    """Convert abc_path; return the path of the MusicXML written, or None."""
+    env = dict(os.environ, PYTHONWARNINGS="ignore")
+    r = subprocess.run([sys.executable, os.path.join(repo, "utils", "abc2xml.py"), abc_path, "-o", out_dir],
+                       capture_output=True, text=True, env=env)
+    log.write(f"$ abc2xml {abc_path}\n{r.stdout}{r.stderr}")
+    xml = os.path.join(out_dir, os.path.splitext(os.path.basename(abc_path))[0] + ".xml")
+    return xml if r.returncode == 0 and os.path.exists(xml) else None
+
+
+def convert(repo, abc_path, out_dir, n_systems=None):
+    """draft.abc -> out_dir/draft.musicxml, repairing the ABC once if needed.
+    Returns the exit status (0 = draft.musicxml written)."""
+    with open(abc_path, encoding="utf-8") as f:
+        original = f.read()
+    repaired_path = os.path.splitext(abc_path)[0] + ".repaired.abc"
+    out = os.path.join(out_dir, "draft.musicxml")
+    if os.path.exists(out):
+        os.remove(out)
+    notes = []
+    text, removed = clean_header(original)
+    for line in removed:
+        notes.append(f"header line {line!r} is not ABC (abc2xml would read it as notes): commented out")
+    with open(os.path.join(out_dir, "abc2xml.log"), "w", encoding="utf-8") as log:
+        for attempt in (1, 2):
+            src = abc_path
+            if text != original:
+                with open(repaired_path, "w", encoding="utf-8") as f:
+                    f.write(text)
+                src = repaired_path
+            for n in notes:
+                print(f"repair: {n}", file=sys.stderr)
+                log.write(f"repair: {n}\n")
+            notes = []
+            xml = run_abc2xml(repo, src, out_dir, log)
+            if xml:
+                os.replace(xml, out)
+                break
+            err = parse_error(repo, text) or "abc2xml wrote nothing and reported no parse error"
+            msg = f"abc2xml failed on {src}: {err}"
+            print(msg, file=sys.stderr)
+            log.write(msg + "\n")
+            if attempt == 2:
+                break
+            text, old, new = repair_score_line(text)
+            if old is None:
+                break
+            notes.append(f"{old!r} -> {new!r} (brackets balanced, undefined voices dropped); retrying")
+    if not os.path.exists(out):
+        print(f"ERROR: no draft.musicxml. Fix the ABC at the error above (in a copy of {abc_path}), then run "
+              f"legato_draft.py --repo {repo} --from-abc <that file> --out {out_dir}; meanwhile proofread from "
+              "draft.abc and systems/NNN.abc", file=sys.stderr)
+        return 2
+    if src != abc_path:
+        print(f"converted the repaired copy {src}; {abc_path} is unchanged", file=sys.stderr)
     got = musicxml_systems(out)
     print(f"wrote {out}: {got} systems")
-    if got != len(segs):
+    if n_systems and got != n_systems:
         # merging malformed per-system ABC can drop the systems after the faulty one
-        print(f"WARNING: {len(segs)} systems were transcribed but draft.musicxml has {got}; "
+        print(f"WARNING: {n_systems} systems were transcribed but draft.musicxml has {got}; "
               "compare draft.abc with systems/NNN.abc and fix the ABC of the system where it stops",
               file=sys.stderr)
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

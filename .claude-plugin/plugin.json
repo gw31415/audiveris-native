@@ -1,7 +1,7 @@
 {
   "name": "audiveris-native",
   "description": "Score image to MusicXML: a LEGATO 2 OMR draft (optionally cross-checked against an audiveris-native draft) is proofread system by system against the image by a vision model.",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "author": { "name": "gw31415" },
   "homepage": "https://github.com/gw31415/audiveris-native",
   "repository": "https://github.com/gw31415/audiveris-native",
