@@ -5,7 +5,7 @@
     {
       "name": "audiveris-native",
       "source": "./",
-      "description": "Skill score-transcription: transcribe score images to MusicXML with a vision model, using the audiveris-native OMR output as a reference."
+      "description": "Skill score-transcription: transcribe score images to MusicXML with a vision model, correcting a LEGATO 2 draft against the image, with the audiveris-native OMR output as a second draft (or the fallback)."
     }
   ]
 }

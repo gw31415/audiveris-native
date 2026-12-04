@@ -51,13 +51,20 @@ MCP からの実行は PATH が通らないことがあるので、`~/.cargo/bin
    出力が長いときは `summary --measures 1-16` のように分ける。`unknown option --report` で止まるなら CLI が古いので、
    サーバー側の準備の `cargo install` で更新する。
 
+   **LEGATO 2 もサーバーにある**（[legato.md](legato.md) の導入を `~/legato` に済ませた）なら、主の下書きはこちら。
+   上の OMR（数十秒）の後に流す。1 段 40 秒ほどかかるので、`wait_execution` で終わりを待つ:
+   ```json
+   ["bash","-c","S=$HOME/audiveris-native/skills/score-transcription/scripts; $HOME/legato/.venv/bin/python $S/legato_draft.py --repo $HOME/legato --out legato page-*.png && python3 $S/scoretool.py zoom legato/systems crops --score legato/draft.musicxml && python3 $S/scoretool.py check legato/draft.musicxml; python3 $S/scoretool.py diff legato/draft.musicxml omr.musicxml"]
+   ```
+   このときは上の `crops` を省く（`zoom` が `crops/` に LEGATO の段の画像を作り、`summary` の段番号と合う）。段ごとの下書きは `legato/systems/NNN.abc` を読む。
+
 4. **画像を見る**: `get_image(path="crops/page-1.png")`（全体）、`crops/S01.png`、`crops/S01-1-2.png` …
    （1 MiB 以下。超えるときは `crops --split 1` で作り直す）。
    - `get_image` が失敗する場合（サーバーとクライアントの MCP プロトコルの不一致など）で、手元に
      ファイルを扱える環境（Claude Code など）があれば、`["base64","-w0","crops/S01.png"]` の出力を
      手元でデコードして画像として読む。それも無理なら、ユーザーに元画像を会話に直接添付してもらう。
 
-5. **修正**: 最初に `["cp","omr.musicxml","score.musicxml"]`。直した `<measure>` を `fix.xml` に書いて
+5. **修正**: 最初に `["cp","omr.musicxml","score.musicxml"]`（LEGATO があれば `["cp","legato/draft.musicxml","score.musicxml"]`）。直した `<measure>` を `fix.xml` に書いて
    `scoretool.py replace score.musicxml --part P1 --measure 5 fix.xml`。
    - 書き込みは `write_file(path="fix.xml", content=...)`。失敗する場合は引数で渡す:
      `["bash","-c","printf '%s' \"$1\" > fix.xml","_","<measure number=\"5\">…</measure>"]`
