@@ -9,13 +9,15 @@ Standard library only (cropping uses Pillow when present, else ImageMagick).
   scoretool.py check    SCORE.musicxml
   scoretool.py diff     A.musicxml B.musicxml [--brief]
   scoretool.py crops    DEBUG_DIR OUT_DIR IMAGE... [--split N] [--pad K]
-  scoretool.py zoom     SYSTEMS_DIR OUT_DIR [--split N] [--score DRAFT.musicxml]
+  scoretool.py zoom     SYSTEMS_DIR OUT_DIR [--split N] [--score DRAFT.musicxml] [--grid treble]
   scoretool.py extract  SCORE.musicxml --measures 3-4 [--part P1]
   scoretool.py replace  SCORE.musicxml --part P1 --measure 3 FRAGMENT.xml [-o OUT]
   scoretool.py insert   SCORE.musicxml --part P1 --after 3 FRAGMENT.xml [-o OUT]
   scoretool.py delete   SCORE.musicxml --part P1 --measure 3 [-o OUT]
+  scoretool.py delete-part SCORE.musicxml --part P6 [--part P7] [--staff N] [-o OUT]
+  scoretool.py time     SCORE.musicxml --measures 111-end --time 6/8 [--part P1] [-o OUT]
   scoretool.py graft    SCORE.musicxml --part P3 --measure 37 [--staff 1] OTHER.musicxml
-                        --from-part P4 --from-measure 81 [--from-staff N] [-o OUT]
+                        --from-part P4 --from-measure 81 [--from-staff N] [--with-notations] [-o OUT]
   scoretool.py split    SCORE.musicxml --measure 3 --at 2 [--part P1] [-o OUT]
   scoretool.py merge    SCORE.musicxml --measure 3 [--part P1] [-o OUT]
   scoretool.py renumber SCORE.musicxml [-o OUT]
@@ -668,11 +670,21 @@ def cmd_diff(args):
         for k, s in enumerate(sb):
             if k not in {j for _, j in pairs}:
                 print(f"  B {s['label']}: no counterpart in A")
-    na = max(len(sa[i]["bars"]) for i, _ in pairs)
-    nb = max(len(sb[j]["bars"]) for _, j in pairs)
+    # the longest paired staff of each side numbers the bars (a staff can be
+    # shorter, e.g. an extra part that stops early or starts on a later page)
+    ra = max((sa[i] for i, _ in pairs), key=lambda s: len(s["bars"]))
+    rb = max((sb[j] for _, j in pairs), key=lambda s: len(s["bars"]))
+    na, nb = len(ra["bars"]), len(rb["bars"])
+    for side, streams, idx, n in (("A", sa, [i for i, _ in pairs], na), ("B", sb, [j for _, j in pairs], nb)):
+        for k in idx:
+            if len(streams[k]["bars"]) < n:
+                print(f"WARNING: {side} {streams[k]['label']} has {len(streams[k]['bars'])} bars, "
+                      f"fewer than the {n} of {(ra if side == 'A' else rb)['label']}; its missing bars count as empty")
+
+    from collections import Counter
 
     def bar(s, k):
-        return s["bars"][k][1] if k < len(s["bars"]) else {}
+        return s["bars"][k][1] if k < len(s["bars"]) else Counter()
     if na == nb:
         bar_pairs = [(k, k) for k in range(na)]
     else:
@@ -685,7 +697,7 @@ def cmd_diff(args):
         bar_pairs = align(na, nb, lambda i, j: bar_similarity(ka[i], kb[j]), 0.5)
         print(f"WARNING: bar counts differ ({na} in A, {nb} in B); bars aligned by content, "
               "unmatched bars (an extra or missed barline, a multi-measure rest counted differently):")
-        for side, other, s, k in (("A", "B", sa[pairs[0][0]], 0), ("B", "A", sb[pairs[0][1]], 1)):
+        for side, other, s, k in (("A", "B", ra, 0), ("B", "A", rb, 1)):
             run = []
             for p in bar_pairs + [(-1, -1)]:
                 if p[1 - k] is None:
@@ -698,8 +710,9 @@ def cmd_diff(args):
                     run = []
 
     def num(s, k):
-        return s["bars"][k][0]
-    shifted = any(num(sa[pairs[0][0]], x) != num(sb[pairs[0][1]], y)
+        ref = ra if any(s is x for x in sa) else rb
+        return (s["bars"] if k < len(s["bars"]) else ref["bars"])[k][0]
+    shifted = any(num(ra, x) != num(rb, y)
                   for x, y in bar_pairs if x is not None and y is not None)
     compared = [(x, y) for x, y in bar_pairs if x is not None and y is not None]
     any_bad = set()
@@ -831,68 +844,329 @@ def cmd_crops(args):
               f"{e['measures_detected']} measures detected" + (f" -> {pieces}" if pieces else ""))
 
 
-def find_staves(gray):
-    """[(top, bottom)] of the five-line staves of a binarized system image
-    (0 = ink), from the rows that are mostly ink, and the interline."""
+def column_ink(img, x0, x1, top, bottom):
+    """Fraction of ink (0) per column x0..x1-1 between rows top..bottom-1 of a binary image."""
     from PIL import Image
-    w, h = gray.size
-    rows = list(gray.resize((1, h), Image.BOX).tobytes())
+    w, h = img.size
+    x0, x1 = max(0, int(x0)), min(w, int(x1))
+    top, bottom = max(0, int(top)), min(h, int(bottom))
+    if x1 <= x0 or bottom <= top:
+        return [0.0] * max(0, x1 - x0)
+    cols = img.crop((x0, top, x1, bottom)).resize((x1 - x0, 1), Image.BOX).tobytes()
+    return [1 - v / 255 for v in cols]
+
+
+def row_ink(img, x0=0, x1=None):
+    from PIL import Image
+    w, h = img.size
+    x1 = w if x1 is None else x1
+    return [1 - v / 255 for v in img.crop((x0, 0, x1, h)).resize((1, h), Image.BOX).tobytes()]
+
+
+def skew_slope(ink):
+    """The slope (dy/dx) of the staff lines of a binarized system image, found as
+    the shear that makes the row profile sharpest. Scans are often rotated by a
+    few pixels over the width, which spreads each staff line over several rows
+    and hides it from a plain row profile."""
+    w, h = ink.size
+    n = 24
+    strips = []
+    for k in range(n):
+        x0, x1 = k * w // n, (k + 1) * w // n
+        strips.append(((x0 + x1) / 2, row_ink(ink, x0, x1)))
+    best = (-1.0, 0.0)
+    for step in range(-60, 61):
+        s = step * 0.0004                          # up to about 1.4 degrees
+        comb = [0.0] * h
+        for xc, prof in strips:
+            d = round(s * xc)
+            lo, hi = max(0, -d), min(h, h - d)
+            for y in range(lo, hi):
+                comb[y] += prof[y + d]
+        score = sum(v * v for v in comb)
+        if score > best[0]:
+            best = (score, s)
+    return best[1]
+
+
+STRIP = 48
+
+
+def unwarp(img, slope, offsets):
+    """Apply what straighten() found to a binary or grayscale image of the system."""
+    from PIL import Image
+    if slope:
+        img = img.transform(img.size, Image.AFFINE, (1, 0, 0, slope, 1, 0), resample=Image.NEAREST,
+                            fillcolor=255)
+    if not any(offsets):
+        return img
+    out = Image.new("L", img.size, 255)
+    for i, d in enumerate(offsets):
+        x0 = i * STRIP
+        out.paste(img.crop((x0, 0, min(img.width, x0 + STRIP), img.height)), (x0, -d))
+    return out
+
+
+def straighten(ink):
+    """Straighten the staff lines of a binarized system image: shear it by the
+    skew, then shift narrow vertical strips up or down where the scan is bowed
+    or wavy. Returns (slope, strip offsets) for unwarp()."""
+    slope = skew_slope(ink)
+    img = unwarp(ink, slope, [])
+    w, h = img.size
+    n = -(-w // STRIP)
+    prof = row_ink(img)
+    peak = max(prof) if prof else 0
+    lines = [y for y in range(h) if prof[y] >= 0.5 * peak] if peak >= 0.2 else []
+    if not lines:
+        return slope, [0] * n
+    reach = 6
+    offsets = []
+    for x0 in range(0, w, STRIP):
+        p = row_ink(img, x0, min(w, x0 + STRIP))
+        best = (-1.0, 0)
+        for d in range(-reach, reach + 1):
+            score = sum(p[y + d] for y in lines if 0 <= y + d < h)
+            # prefer no shift on a tie (blank margins)
+            if score > best[0] + 1e-9 or (abs(score - best[0]) <= 1e-9 and abs(d) < abs(best[1])):
+                best = (score, d)
+        offsets.append(best[1] if best[0] >= 0.3 * len(lines) else None)
+    if all(d is None for d in offsets):
+        return slope, [0] * n
+    # strips without staff lines (margins) take the nearest known offset; then a median of 3
+    filled = []
+    for i, d in enumerate(offsets):
+        if d is None:
+            d = min((abs(i - j), offsets[j]) for j in range(n) if offsets[j] is not None)[1]
+        filled.append(d)
+    return slope, [sorted(filled[max(0, i - 1):i + 2])[len(filled[max(0, i - 1):i + 2]) // 2] for i in range(n)]
+
+
+def find_staves(ink):
+    """[(top, bottom)] of the five-line staves of a straightened binary system
+    image (0 = ink), and the interline."""
+    prof = row_ink(ink)
+    peak = max(prof) if prof else 0
+    if peak < 0.2:
+        return [], 0
     lines, run = [], []
-    for y, v in enumerate(rows + [255]):
-        if v < 255 * 0.5:          # more than half of the row is ink
+    for y, v in enumerate(prof + [0]):
+        if v >= 0.5 * peak:
             run.append(y)
         elif run:
             lines.append((run[0] + run[-1]) / 2)
             run = []
-    if len(lines) < 5:
+    if len(lines) < 4:
         return [], 0
     gaps = sorted(b - a for a, b in zip(lines, lines[1:]))
     inter = gaps[len(gaps) // 2]
-    staves, group = [], [lines[0]]
+    groups, group = [], [lines[0]]
     for a, b in zip(lines, lines[1:]):
-        if b - a > 1.6 * inter:
-            staves.append(group)
-            group = []
-        group.append(b)
-    staves.append(group)
-    return [(int(g[0]), int(g[-1]) + 1) for g in staves if len(g) >= 4], inter
+        if 0.7 * inter <= b - a <= 1.4 * inter:
+            group.append(b)
+        else:
+            groups.append(group)
+            group = [b]
+    groups.append(group)
+    staves = []
+    for g in groups:
+        while len(g) >= 4:                      # a ledger-like extra line: keep 5 evenly spaced
+            take = g[:5]
+            staves.append((int(take[0]) - 1, int(take[-1]) + 2))
+            g = g[5:]
+    if not staves:
+        return [], 0
+    inter = (staves[0][1] - staves[0][0] - 3) / 4 if len(groups[0]) >= 5 else inter
+    return staves, inter
 
 
-def find_barlines(gray, staves, inter):
-    """x positions of the barlines: columns that are ink over the full height of every staff."""
-    from PIL import Image
-    w, _ = gray.size
-    dark = [True] * w
-    for top, bottom in staves:
-        cols = gray.crop((0, top, w, bottom)).resize((w, 1), Image.BOX).tobytes()
-        dark = [d and v < 255 * 0.15 for d, v in zip(dark, cols)]
-    bars, run = [], []
-    for x, d in enumerate(dark + [False]):
-        if d:
-            run.append(x)
+def staff_extent(ink, staff, inter):
+    """x range over which the staff's lines are drawn."""
+    top, bottom = staff
+    w, _ = ink.size
+    prof = row_ink(ink, 0, w)
+    peak = max(prof[top:bottom])
+    rows, run = [], []
+    for y in range(top, bottom + 1):
+        if y < bottom and prof[y] >= 0.5 * peak:
+            run.append(y)
         elif run:
-            if bars and run[0] - bars[-1][1] <= inter:   # thick or double barline
-                bars[-1] = (bars[-1][0], run[-1])
-            else:
-                bars.append((run[0], run[-1]))
+            rows.append((run[0] + run[-1]) // 2)
             run = []
+    present = None
+    for y in rows:
+        cols = column_ink(ink, 0, w, y - 1, y + 2)
+        on = [v > 0.3 for v in cols]
+        present = on if present is None else [a + b for a, b in zip(present, on)]
+    present = [p >= 3 for p in present]
+    win = max(2, int(inter))
+    runs, x = [], 0
+    # the longest stretch of columns with the lines present, bridging gaps under inter
+    left = right = None
+    gap = 0
+    for x, p in enumerate(present):
+        if p:
+            if left is None:
+                left = x
+            right = x
+            gap = 0
+        elif left is not None:
+            gap += 1
+            if gap > win:
+                runs.append((left, right))
+                left, gap = None, 0
+    if left is not None:
+        runs.append((left, right))
+    if not runs:
+        return 0, w - 1
+    return max(runs, key=lambda r: r[1] - r[0])
 
-    def ink(x0, x1, top, bottom):
-        x0, x1 = max(0, int(x0)), min(w, int(x1))
-        if x1 <= x0:
-            return 0.0
-        data = gray.crop((x0, top, x1, bottom)).tobytes()
-        return data.count(0) / len(data)
-    # Next to a barline the staff is nearly blank (staff lines only); next to the
-    # stacked digits of a time signature, which also cross the whole staff, it is not.
-    return [(x0, x1) for x0, x1 in bars
-            if all(max(ink(x0 - 0.6 * inter, x0 - 0.15 * inter, t, b),
-                       ink(x1 + 0.15 * inter, x1 + 0.6 * inter, t, b)) < 0.4 for t, b in staves)]
+
+FULL = 0.97
+
+
+def find_barlines(ink, staves, inter, extent=None):
+    """x ranges (x0, x1) of the barlines of a straightened binary system image:
+    vertical strokes that fill every staff from its top line to its bottom line,
+    have nearly blank staff on both sides (unlike time-signature digits and note
+    stems with heads) and do not run on beyond the staff, except into the
+    neighbouring staff of the same system (unlike stems)."""
+    w, h = ink.size
+    x_lo, x_hi = extent or (0, w)
+    per_staff = []
+    for si, (top, bottom) in enumerate(staves):
+        cols = column_ink(ink, 0, w, top + 1, bottom - 1)
+        cands, run = [], []
+        for x, v in enumerate(cols + [0]):
+            if v >= 0.8 and x_lo - inter <= x <= x_hi + inter:
+                run.append(x)
+            elif run:
+                # a barline is ink from the top line to the bottom line in some column;
+                # stems, digits and slurs crossing the staff leave a few rows blank
+                if max(cols[run[0]:run[-1] + 1]) >= FULL:
+                    if cands and run[0] - cands[-1][1] <= 0.8 * inter:   # thick or double barline
+                        cands[-1] = (cands[-1][0], run[-1])
+                    else:
+                        cands.append((run[0], run[-1]))
+                run = []
+
+        def frac(x0, x1, t, b):
+            c = column_ink(ink, x0, x1, t, b)
+            return max(c) if c else 0.0
+
+        def area(x0, x1, t, b):
+            c = column_ink(ink, x0, x1, t, b)
+            return sum(c) / len(c) if c else 0.0
+        keep = []
+        for x0, x1 in cands:
+            if x1 - x0 > 1.5 * inter:            # a beam or a solid block, not a line
+                continue
+            sides = (area(x0 - 0.6 * inter, x0 - 0.15 * inter, top, bottom),
+                     area(x1 + 0.15 * inter, x1 + 0.6 * inter, top, bottom))
+            # barlines are drawn thicker than stems; a barline may have an accidental,
+            # a time signature or repeat dots right after it, so one blank side is enough
+            heavy = sum(1 for v in cols[x0:x1 + 1] if v >= FULL) >= 0.18 * inter
+            if (min(sides) if heavy else max(sides)) >= 0.4:
+                continue
+            # a stem has its notehead or beam at one end, on one side; a barline
+            # has only staff lines in all four corners
+            half = 0.6 * inter
+            corners = [area(xa, xb, ya, yb)
+                       for xa, xb in ((x0 - 0.7 * inter, x0 - 0.1 * inter), (x1 + 0.1 * inter, x1 + 0.7 * inter))
+                       for ya, yb in ((top, top + half), (bottom - half, bottom))]
+            if not heavy and max(corners) >= 0.55:
+                continue
+            ok = True
+            for direction in (-1, 1):
+                if direction < 0:
+                    t, b = top - 0.8 * inter, top - 0.25 * inter
+                    nb = staves[si - 1] if si > 0 else None
+                    gap = (nb[1], top) if nb else None
+                else:
+                    t, b = bottom + 0.25 * inter, bottom + 0.8 * inter
+                    nb = staves[si + 1] if si + 1 < len(staves) else None
+                    gap = (bottom, nb[0]) if nb else None
+                # running on towards another staff of the system is fine (a system
+                # barline; it must then be found in every staff); beyond the outer
+                # staves it is a stem
+                # (a rehearsal letter sitting on a barline is a wide blob, not a thin line)
+                if not gap and frac(x0, x1 + 1, t, b) > 0.75 \
+                        and area(x0 - 0.6 * inter, x1 + 0.6 * inter, t, b) < 0.45:
+                    ok = False
+            if ok:
+                keep.append((x0, x1))
+        per_staff.append(keep)
+    if not per_staff:
+        return []
+    out = []
+    for x0, x1 in per_staff[0]:
+        if all(any(abs((a + b) / 2 - (x0 + x1) / 2) <= inter for a, b in other) for other in per_staff[1:]):
+            out.append((x0, x1))
+    return out
+
+
+def measure_edges(ink, staves, inter):
+    """x positions that bound the measures of a system: the start of the staff
+    lines, every barline, and the end of the staff lines."""
+    exts = [staff_extent(ink, s, inter) for s in staves]
+    left, right = min(e[0] for e in exts), max(e[1] for e in exts)
+    bars = find_barlines(ink, staves, inter, (left, right))
+    edges = [(a + b) / 2 for a, b in bars]
+    if not edges or edges[0] - left > 2 * inter:
+        edges = [left] + edges
+    else:
+        edges[0] = min(edges[0], left)
+    # after a double barline at the end of a system there may be only a courtesy
+    # key or time signature, not a measure
+    courtesy = bars and bars[-1][1] - bars[-1][0] >= 0.5 * inter and right - bars[-1][1] < 6 * inter
+    if right - edges[-1] > 2 * inter and not courtesy:
+        edges.append(right)
+    # a measure narrower than two interlines is a double barline split in two
+    out = [edges[0]]
+    for x in edges[1:]:
+        if x - out[-1] >= 2 * inter:
+            out.append(x)
+        else:
+            out[-1] = x if len(out) > 1 else out[-1]
+    return out
+
+
+CLEF_BOTTOM = {"treble": ("E", 4), "bass": ("G", 2), "alto": ("F", 3), "tenor": ("D", 3)}
+
+
+def draw_pitch_grid(piece, staves, y0, scale, clef):
+    """Label every line and space of each staff, and 4 ledger lines above and
+    below (dashed), with its pitch name for the clef, on an RGB copy of piece."""
+    from PIL import ImageDraw
+    steps = "CDEFGAB"
+    name, octave = CLEF_BOTTOM[clef]
+    base = octave * 7 + steps.index(name)
+    img = piece.convert("RGB")
+    d = ImageDraw.Draw(img)
+    for top, bottom in staves:
+        y_top, y_bot = (top + 1 - y0) * scale, (bottom - 2 - y0) * scale
+        step = (y_bot - y_top) / 8
+        for pos in range(-8, 17):
+            y = y_bot - pos * step
+            if not 0 <= y < img.height:
+                continue
+            n = base + pos
+            label = f"{steps[n % 7]}{n // 7}"
+            color = (200, 0, 0) if pos % 2 == 0 else (0, 90, 200)
+            if pos % 2 == 0 and not 0 <= pos <= 8:
+                for x in range(0, img.width, 12):
+                    d.line([(x, y), (x + 5, y)], fill=(150, 150, 150))
+            for x in range(2, img.width, 360):
+                d.text((x, y - 6), label, fill=color)
+    return img
 
 
 def cmd_zoom(args):
     """Zoomed views of N measures from system images without Audiveris debug output
-    (e.g. LEGATO's systems/NNN.png), splitting at barlines found in the image."""
+    (e.g. LEGATO's systems/NNN.png), split at barlines found in the image. When the
+    barlines found disagree with the draft's measure count for the system, or no
+    staff is found, the system is cut into equal overlapping slices marked as
+    approximate instead, so that no crop carries a wrong measure number."""
     try:
         from PIL import Image
     except ImportError:
@@ -908,57 +1182,80 @@ def cmd_zoom(args):
             print(f"note: {len(files)} system images, {len(drafted)} systems in {args.score}")
     os.makedirs(args.out, exist_ok=True)
     index = []
+    exact = 0
     for k, f in enumerate(files, 1):
         with Image.open(os.path.join(args.systems, f)) as im:
             gray = im.convert("L")
         ink = gray.point(lambda p: 0 if p < 160 else 255)
-        staves, inter = find_staves(ink)
+        slope, offsets = straighten(ink)
+        flat = unwarp(ink, slope, offsets)
+        staves, inter = find_staves(flat)
         name = f"S{k:02d}.png"
         gray.save(os.path.join(args.out, name), optimize=True)
-        entry = {"system": k, "image": os.path.join(args.systems, f), "file": name,
-                 "staves": len(staves), "measures_detected": 0, "pieces": []}
-        if not staves:
-            print(f"{name}: no staves found; look at the whole system")
-            index.append(entry)
-            continue
-        bars = find_barlines(ink, staves, inter)
         w, h = gray.size
-        # left end of the staff lines: the start of the first measure (with the clef etc.)
-        top_line = list(ink.crop((0, staves[0][0], w, staves[0][0] + 1)).tobytes())
-        left = next((x for x, v in enumerate(top_line) if v == 0), 0)
-        edges = [b[0] for b in bars]
-        if not edges or edges[0] - left > 2 * inter:
-            edges = [left] + edges
+        want = drafted[k - 1] if drafted and k <= len(drafted) else None
+        edges = measure_edges(flat, staves, inter) if staves else []
         measures = max(0, len(edges) - 1)
-        entry["measures_detected"] = measures
-        y0 = max(0, int(staves[0][0] - args.pad * inter))
-        y1 = min(h, int(staves[-1][1] + args.pad * inter))
-        upscale = args.upscale or (2 if inter < 16 else 1)
-        if args.split:
+        entry = {"system": k, "image": os.path.join(args.systems, f), "file": name,
+                 "staves": len(staves), "measures_detected": measures, "draft_measures": want,
+                 "approximate": False, "pieces": []}
+        if not staves:
+            line = f"{name}: no staves found"
+            entry["approximate"] = True
+        elif want is not None and measures != want:
+            line = (f"{name}: {len(staves)} {'staff' if len(staves) == 1 else 'staves'}, {measures} measures found in the image but the draft "
+                    f"has {want}: check the barlines in the image")
+            entry["approximate"] = True
+        else:
+            line = f"{name}: {len(staves)} {'staff' if len(staves) == 1 else 'staves'}, {measures} measures detected"
+            exact += want is not None
+        if staves:
+            y0 = max(0, int(staves[0][0] - args.pad * inter))
+            y1 = min(h, int(staves[-1][1] + args.pad * inter))
+        else:
+            y0, y1 = 0, h
+        upscale = args.upscale or (max(1, -(-40 // int(inter))) if staves else 2)
+        straight = unwarp(gray, slope, offsets)
+
+        def save_piece(box, piece_name):
+            c = straight.crop(box)
+            if upscale > 1:
+                c = c.resize((c.width * upscale, c.height * upscale), Image.LANCZOS)
+            if args.grid and staves:
+                c = draw_pitch_grid(c, staves, box[1], upscale, args.grid)
+            c.save(os.path.join(args.out, piece_name), optimize=True)
+        if args.split and not entry["approximate"]:
             for a in range(0, measures, args.split):
                 b = min(measures, a + args.split)
                 box = (max(0, int(edges[a] - inter)), y0, min(w, int(edges[b] + inter)), y1)
                 piece = f"S{k:02d}-{a + 1}-{b}.png"
-                c = gray.crop(box)
-                if upscale > 1:
-                    c = c.resize((c.width * upscale, c.height * upscale), Image.LANCZOS)
-                c.save(os.path.join(args.out, piece), optimize=True)
+                save_piece(box, piece)
                 entry["pieces"].append({"file": piece, "measures_in_system": [a + 1, b]})
+        elif args.split:
+            # equal slices, each overlapping its neighbours by a quarter of its width
+            left, right = (edges[0], edges[-1]) if len(edges) > 1 else (0, w)
+            n = max(1, -(-(want or measures or 4) // args.split))
+            step = (right - left) / n
+            for i in range(n):
+                box = (max(0, int(left + (i - 0.25) * step)), y0, min(w, int(left + (i + 1.25) * step)), y1)
+                piece = f"S{k:02d}-approx-{i + 1}of{n}.png"
+                save_piece(box, piece)
+                entry["pieces"].append({"file": piece, "approx_x": [box[0], box[2]], "measures_in_system": None})
+            line += f"; {n} overlapping slices, not cut at barlines (count the measures yourself)"
         index.append(entry)
-        line = f"{name}: {len(staves)} staves, {measures} measures detected"
-        if drafted and k <= len(drafted) and drafted[k - 1] != measures:
-            line += f" (draft has {drafted[k - 1]}: check the barlines in the image)"
         if entry["pieces"]:
             line += " -> " + ", ".join(p["file"] for p in entry["pieces"])
         print(line)
     with open(os.path.join(args.out, "index.json"), "w") as fh:
         json.dump(index, fh, indent=1)
+    if drafted:
+        print(f"barlines agree with the draft in {exact} of {len(files)} systems")
 
 
 # ---------------------------------------------------------------- editing
 
 PART_RE = r'<part\s+id="{}"\s*>'
-MEASURE_RE = r'<measure\b[^>]*\bnumber="{}"[^>]*>'
+MEASURE_RE = r'<measure(?=[\s>])[^>]*\bnumber="{}"[^>]*>'
 
 
 def part_span(text, pid):
@@ -1023,7 +1320,7 @@ def cmd_extract(args):
     for pid in pids:
         p0, p1 = part_span(text, pid)
         print(f"<!-- part {pid} -->")
-        for m in re.finditer(r"<measure\b[^>]*>", text[p0:p1]):
+        for m in re.finditer(r"<measure(?=[\s>])[^>]*>", text[p0:p1]):
             num = re.search(r'number="(-?\d+)', m.group())
             if num and rng[0] <= int(num.group(1)) <= rng[1]:
                 s, e = measure_span(text, pid, re.search(r'number="([^"]+)"', m.group()).group(1))
@@ -1052,9 +1349,9 @@ def renumber_text(text):
     out, pos = [], 0
     for pm in re.finditer(r'<part\s+id="[^"]+"\s*>', text):
         p1 = text.index("</part>", pm.end())
-        first = re.compile(r'<measure\b[^>]*\bnumber="(-?\d+)').search(text, pm.end(), p1)
+        first = re.compile(r'<measure(?=[\s>])[^>]*\bnumber="(-?\d+)').search(text, pm.end(), p1)
         n = int(first.group(1)) if first else 1
-        for mm in re.compile(r'(<measure\b[^>]*\bnumber=")([^"]*)(")').finditer(text, pm.end(), p1):
+        for mm in re.compile(r'(<measure(?=[\s>])[^>]*\bnumber=")([^"]*)(")').finditer(text, pm.end(), p1):
             out.append(text[pos:mm.start()])
             out.append(f"{mm.group(1)}{n}{mm.group(3)}")
             pos = mm.end()
@@ -1172,7 +1469,7 @@ def cmd_merge(args):
     for pid in part_ids(text, args.part):
         s, e = measure_span(text, pid, args.measure)
         m1 = ET.fromstring(text[s:e])
-        nxt = re.compile(r"<measure\b[^>]*>").search(text, e, part_span(text, pid)[1])
+        nxt = re.compile(r"<measure(?=[\s>])[^>]*>").search(text, e, part_span(text, pid)[1])
         if not nxt:
             sys.exit(f"{pid} m{args.measure}: no next measure to merge")
         number = re.search(r'number="([^"]+)"', nxt.group()).group(1)
@@ -1195,9 +1492,220 @@ def staff_count(text, pid):
     return max(found + [1])
 
 
+def measure_spans(text, pid):
+    """[(start, end, number)] of the <measure> elements of a part, in order."""
+    p0, p1 = part_span(text, pid)
+    out = []
+    for m in re.compile(r"<measure(?=[\s>])[^>]*>").finditer(text, p0, p1):
+        number = re.search(r'number="([^"]*)"', m.group()).group(1)
+        end = text.index("</measure>", m.end()) + len("</measure>")
+        start = text.rfind("\n", 0, m.start()) + 1
+        if text[start:m.start()].strip():
+            start = m.start()
+        if text[end:end + 1] == "\n":
+            end += 1
+        out.append((start, end, number))
+    return out
+
+
+def rewrite_measures(text, pid, fn):
+    """Apply fn(measure element, index) to every measure of a part; fn returns
+    the new element, or None to leave the measure's text untouched."""
+    out, pos = [], 0
+    for i, (s, e, _) in enumerate(measure_spans(text, pid)):
+        new = fn(ET.fromstring(text[s:e]), i)
+        if new is not None:
+            out.append(text[pos:s])
+            out.append(measure_xml(new))
+            pos = e
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def cmd_delete_part(args):
+    """Delete a whole part (an extra part the OMR invented), or one staff of a
+    multi-staff part (--staff)."""
+    text = read_text(args.score)
+    for pid in args.part:
+        part_span(text, pid)                     # exits if missing
+        if args.staff:
+            text = delete_staff(text, pid, args.staff)
+            continue
+        m = re.search(r'[ \t]*<score-part\s+id="{}"[\s\S]*?</score-part>\n?'.format(re.escape(pid)), text)
+        if m:
+            text = text[:m.start()] + text[m.end():]
+        m = re.search(r'[ \t]*<part\s+id="{}"\s*>[\s\S]*?</part>\n?'.format(re.escape(pid)), text)
+        text = text[:m.start()] + text[m.end():]
+        print(f"deleted part {pid}")
+    # part groups left with no part inside
+    while True:
+        m = re.search(r'[ \t]*<part-group\b[^>]*type="start"[^>]*(?:/>|>[\s\S]*?</part-group>)\s*'
+                      r'<part-group\b[^>]*type="stop"[^>]*(?:/>|>[\s\S]*?</part-group>)\n?', text)
+        if not m:
+            break
+        text = text[:m.start()] + text[m.end():]
+    if not re.search(r"<part\s+id=", text):
+        sys.exit("that would delete every part; nothing written")
+    write_checked(args, text)
+
+
+def delete_staff(text, pid, staff):
+    nst = staff_count(text, pid)
+    if nst < 2 or not 1 <= staff <= nst:
+        sys.exit(f"part {pid} has {nst} staff(s); --staff {staff} cannot be deleted")
+    removed = [0]
+
+    def num_of(el, tag="staff"):
+        v = el.findtext(tag)
+        return int(v) if v and v.isdigit() else 1
+
+    def fix(m, _):
+        items, _ = timed_items(m)
+        kept = []
+        for onset, el in items:
+            if el.tag in ("note", "direction", "harmony", "figured-bass"):
+                n = num_of(el)
+                if n == staff:
+                    removed[0] += el.tag == "note"
+                    continue
+                if n > staff and el.find("staff") is not None:
+                    el.find("staff").text = str(n - 1)
+            elif el.tag == "attributes":
+                st = el.find("staves")
+                if st is not None:
+                    left = int(st.text) - 1
+                    if left > 1:
+                        st.text = str(left)
+                    else:
+                        el.remove(st)
+                for c in list(el):
+                    if c.tag in ("clef", "staff-details", "measure-style", "transpose") and c.get("number"):
+                        n = int(c.get("number"))
+                        if n == staff:
+                            el.remove(c)
+                        elif n > staff:
+                            c.set("number", str(n - 1))
+                        if nst == 2 and c in list(el):
+                            c.attrib.pop("number", None)
+                if not len(el):
+                    continue
+            elif el.tag == "print":
+                for c in list(el):
+                    if c.tag == "staff-layout" and c.get("number") and int(c.get("number")) >= staff:
+                        el.remove(c)
+            kept.append((onset, el))
+        return rebuild_measure(dict(m.attrib), kept)
+    text = rewrite_measures(text, pid, fix)
+    print(f"{pid}: deleted staff {staff} of {nst} ({removed[0]} notes and rests)")
+    return text
+
+
+def parse_time(s):
+    m = re.fullmatch(r"(\d+(?:\+\d+)*)/(\d+)", s.strip())
+    if not m:
+        sys.exit(f"--time {s}: give it as BEATS/BEAT-TYPE, e.g. 6/8 or 3+2/8")
+    return m.group(1), m.group(2)
+
+
+ATTR_ORDER = ["footnote", "level", "divisions", "key", "time", "staves", "part-symbol", "instruments",
+              "clef", "staff-details", "transpose", "for-part", "directive", "measure-style"]
+
+
+def put_in_attributes(m, el):
+    """Insert el into the measure's first <attributes> (made if needed) in schema order."""
+    attrs = m.find("attributes")
+    if attrs is None:
+        attrs = ET.Element("attributes")
+        lead = 0
+        for i, c in enumerate(m):
+            if c.tag == "print" or (c.tag == "barline" and c.get("location") == "left"):
+                lead = i + 1
+            else:
+                break
+        m.insert(lead, attrs)
+    rank = ATTR_ORDER.index(el.tag)
+    at = len(attrs)
+    for i, c in enumerate(attrs):
+        if c.tag in ATTR_ORDER and ATTR_ORDER.index(c.tag) > rank:
+            at = i
+            break
+    attrs.insert(at, el)
+
+
+def cmd_time(args):
+    """Set the time signature of a measure range: the first measure gets it, every
+    other time signature inside the range goes, and the measure after the range
+    gets back the time that was in effect there (unless it is the same)."""
+    text = read_text(args.score)
+    beats, beat_type = parse_time(args.time)
+    first, _, last = args.measures.partition("-")
+    for pid in part_ids(text, args.part):
+        spans = measure_spans(text, pid)
+        numbers = [n for _, _, n in spans]
+        if first not in numbers:
+            sys.exit(f"{pid}: measure {first} not found")
+        if last in ("", None):
+            last_i = numbers.index(first)
+        elif last == "end":
+            last_i = len(numbers) - 1
+        elif last in numbers:
+            last_i = numbers.index(last)
+        else:
+            sys.exit(f"{pid}: measure {last} not found (use 'end' for the last measure)")
+        first_i = numbers.index(first)
+        # the time in effect at every measure, before the change
+        effective, cur = [], None
+        for s, e, _ in spans:
+            t = ET.fromstring(text[s:e]).find("attributes/time")
+            if t is not None:
+                cur = t
+            effective.append(cur)
+
+        def sig(t):
+            return (t.findtext("beats"), t.findtext("beat-type"), t.get("symbol")) if t is not None else None
+        new = ET.Element("time")
+        ET.SubElement(new, "beats").text = beats
+        ET.SubElement(new, "beat-type").text = beat_type
+        before = effective[first_i - 1] if first_i > 0 else None
+        after = effective[last_i + 1] if last_i + 1 < len(spans) else None
+        changes = []
+
+        def fix(m, i):
+            if i < first_i or i > last_i + 1:
+                return None
+            if i == last_i + 1:
+                own = m.find("attributes/time") is not None
+                if own or sig(after) == sig(new) or after is None:
+                    return None
+                restored = ET.fromstring(ET.tostring(after))
+                put_in_attributes(m, restored)
+                changes.append(f"m{m.get('number')}: back to {after.findtext('beats')}/{after.findtext('beat-type')}")
+                return m
+            for attrs in m.findall("attributes"):
+                for t in attrs.findall("time"):
+                    attrs.remove(t)
+                    changes.append(f"m{m.get('number')}: removed {t.findtext('beats')}/{t.findtext('beat-type')}")
+                if not len(attrs):
+                    m.remove(attrs)
+            if i == first_i and sig(before) != sig(new):
+                put_in_attributes(m, ET.fromstring(ET.tostring(new)))
+                changes.append(f"m{m.get('number')}: {beats}/{beat_type}")
+            return m
+        text = rewrite_measures(text, pid, fix)
+        print(f"{pid}: " + ("; ".join(changes) if changes else "no change"))
+    write_checked(args, text)
+
+
+MARK_TAGS = {"articulations", "ornaments", "technical", "fermata", "dynamics", "arpeggiate",
+             "non-arpeggiate", "other-notation", "accidental-mark"}
+
+
 def cmd_graft(args):
     """Replace the notes of one staff of a measure with the notes of a measure of
-    another file (the other draft), converting divisions, staff and voice numbers."""
+    another file (the other draft), converting divisions, staff and voice numbers.
+    Every voice on the target staff is replaced; the target's attributes (time and
+    key signature, clef) and directions stay. Articulations, ornaments, fermatas
+    and other marks of the source notes are dropped unless with_notations."""
     text = read_text(args.score)
     nst = staff_count(text, args.part)
     if nst > 1 and not args.staff:
@@ -1217,9 +1725,11 @@ def cmd_graft(args):
     items, _ = timed_items(m)
     keep = [(o, el) for o, el in items
             if not (el.tag == "note" and (nst == 1 or on_staff(el, staff)))]
+    replaced = sum(1 for _, el in items if el.tag == "note") - sum(1 for _, el in keep if el.tag == "note")
     used = {el.findtext("voice") for _, el in keep if el.tag == "note"}
     src_items, _ = timed_items(ET.fromstring(src[ss:se]))
     voices, grafted = {}, []
+    dropped = [0]
     for o, el in src_items:
         if el.tag != "note" or (args.from_staff and not on_staff(el, args.from_staff)):
             continue
@@ -1235,6 +1745,14 @@ def cmd_graft(args):
             while str(n) in used or str(n) in voices.values():
                 n += 1
             voices[v] = str(n)
+        nt = el.find("notations")
+        if nt is not None and not args.with_notations:
+            for c in list(nt):
+                if c.tag in MARK_TAGS:
+                    nt.remove(c)
+                    dropped[0] += 1
+            if not len(nt):
+                el.remove(nt)
         if el.find("voice") is None:
             ET.SubElement(el, "voice")
         el.find("voice").text = voices[v]
@@ -1254,7 +1772,11 @@ def cmd_graft(args):
           + f": {len(grafted)} note(s) from {args.from_part} m{args.from_measure}"
           + (f" staff {args.from_staff}" if args.from_staff else "")
           + (f" (divisions {div_s} -> {div_t})" if div_s != div_t else "")
-          + "; clef changes, directions and ties into the neighbouring measures are not copied")
+          + f"; replaced every voice of the target staff ({replaced} note(s))"
+          + (f"; dropped {dropped[0]} articulation/ornament mark(s) of the source (--with-notations keeps them)"
+             if dropped[0] else "")
+          + "; the time signature, clef changes, directions and ties into the neighbouring measures "
+            "are not changed or copied")
     write_checked(args, text)
 
 
@@ -1318,7 +1840,10 @@ def main():
     p.add_argument("--split", type=int, default=2, help="measures per zoomed crop (0: none, default 2)")
     p.add_argument("--pad", type=float, default=6, help="margin above/below the staves in interlines")
     p.add_argument("--upscale", type=int, default=0, help="zoom factor for measure crops (default: auto)")
-    p.add_argument("--score", help="the draft MusicXML: compare the measures found per system with it")
+    p.add_argument("--score", help="the draft MusicXML: compare the measures found per system with it; "
+                                   "where they disagree, cut equal overlapping slices instead")
+    p.add_argument("--grid", choices=sorted(CLEF_BOTTOM), help="label the lines, spaces and ledger lines of "
+                   "the crops with pitch names for this clef (for reading ledger lines)")
     p.set_defaults(func=cmd_zoom)
 
     p = sub.add_parser("extract", help="print the raw <measure> XML of a measure range")
@@ -1342,9 +1867,26 @@ def main():
         p.add_argument("-o", "--output", help="write here instead of overwriting SCORE")
         p.set_defaults(func={"replace": cmd_replace, "insert": cmd_insert, "delete": cmd_delete}[name])
 
-    p = sub.add_parser("graft", help="replace the notes of one measure (one staff of it with --staff) "
-                                     "with those of a measure of another draft, converting divisions, "
-                                     "staff and voice numbers")
+    p = sub.add_parser("delete-part", help="delete a whole part (one the OMR invented), or with --staff one "
+                                           "staff of a multi-staff part")
+    p.add_argument("score")
+    p.add_argument("--part", required=True, action="append", help="part id; repeat for several parts")
+    p.add_argument("--staff", type=int, help="delete only this staff of the part")
+    p.add_argument("-o", "--output")
+    p.set_defaults(func=cmd_delete_part)
+
+    p = sub.add_parser("time", help="set the time signature of a measure range: removes the other time "
+                                    "signatures inside it and restores the previous one after it")
+    p.add_argument("score")
+    p.add_argument("--measures", required=True, help="e.g. 110 (one measure), 111-131, 111-end")
+    p.add_argument("--time", required=True, help="e.g. 6/8, 3/8, 3+2/8")
+    p.add_argument("--part", help="only this part (default: all parts)")
+    p.add_argument("-o", "--output")
+    p.set_defaults(func=cmd_time)
+
+    p = sub.add_parser("graft", help="replace the notes of one measure (every voice of one staff of it with "
+                                     "--staff) with those of a measure of another draft, converting divisions, "
+                                     "staff and voice numbers; the time signature is left as it is")
     p.add_argument("score")
     p.add_argument("--part", required=True)
     p.add_argument("--measure", required=True)
@@ -1353,6 +1895,8 @@ def main():
     p.add_argument("--from-part", required=True)
     p.add_argument("--from-measure", required=True)
     p.add_argument("--from-staff", type=int, help="take only this staff of a multi-staff source part")
+    p.add_argument("--with-notations", action="store_true", help="also copy the source notes' articulations, "
+                   "ornaments, fermatas and other marks (default: dropped; ties, slurs and tuplets are kept)")
     p.add_argument("-o", "--output")
     p.set_defaults(func=cmd_graft)
 
