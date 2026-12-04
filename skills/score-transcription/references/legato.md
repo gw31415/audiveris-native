@@ -10,8 +10,8 @@ ABC を文脈にして 1 段ずつ進む。このスキルでは主の下書き�
   ディスクは仮想環境（PyTorch 込み）と重み 1.9 GB の分が要る。
 - Hugging Face から重みを落とすので、初回は huggingface.co への認証付きの通信が要る（下の「重みの利用条件」）。
 - GPU は不要。**Apple silicon では CPU で動かす**（公式 README: MPS では落ちるか非常に遅い）。`--device cpu` が既定。
-- 手元に無ければ、VPS 等で dev-session-mcp などのシェル系 MCP 経由で動かす。流れは
-  [remote.md](remote.md) と同じ（`legato_draft.py` の出力 `systems/NNN.png` を `get_image` で見る）。
+- 手元に無ければ、VPS 等でシェル系 MCP 経由で動かす。流れは
+  [remote.md](remote.md) と同じ（`legato_draft.py` の出力 `systems/NNN.png` を画像として読む）。
 - 導入はネットワークから数 GB を落とし数分かかるので、実行前にユーザーの了承を取る。
 
 ## 導入

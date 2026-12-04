@@ -9,7 +9,7 @@ description: >-
   side by side and the draft is corrected, not rewritten. Use when the user asks to
   transcribe, digitize, or convert a score / 楽譜 image to MusicXML, or to proofread / 校正 an
   OMR (LEGATO, Audiveris) result. Works with local tools or tools on a remote host reached
-  through a shell MCP such as dev-session-mcp.
+  through a shell MCP (one that runs commands and reads files, images included).
 ---
 
 # 楽譜画像 → MusicXML（VLM 校正）
@@ -50,15 +50,15 @@ description: >-
 
 - **LEGATO 2**: Python 3.12 + PyTorch（CPU でよい。Apple silicon も CPU）、メモリ 15 GB 程度、重み 1.9 GB、
   Hugging Face の gated な重みへのアクセス（利用条件への同意と認証付きの通信）が要る。
-  - 手元の PC で動かすか、VPS 等で dev-session-mcp などのシェル系 MCP 経由で動かす（手順は [references/remote.md](references/remote.md) と同じ）。
+  - 手元の PC で動かすか、VPS 等でシェル系 MCP 経由で動かす（手順は [references/remote.md](references/remote.md) と同じ）。
   - 導入済みか: LEGATO のチェックアウト（例 `~/legato`）と仮想環境 `~/legato/.venv` があるか。
     無ければ導入（[references/legato.md](references/legato.md)）。導入は数 GB を落とすので、実行前にユーザーの了承を取る。
   - 速さは CPU（4 コア）で 1 段あたり 43〜48 秒と、モデルの読み込みに 1 分ほど。段数 × 48 秒を見積もってユーザーに伝える。
 - **audiveris-native**: 単体のバイナリで、数十秒で終わる。
   - **ローカル**: `audiveris-native --help` が通ればそのまま。無ければ導入（[references/install.md](references/install.md)）。
-  - **リモート（dev-session-mcp などシェル系 MCP 経由）**: CLI が VPS 等にある場合。
+  - **リモート（シェル系 MCP 経由）**: CLI が VPS 等にある場合。
     手順は [references/remote.md](references/remote.md)。以下の各コマンドはリモートで実行し、
-    画像は `get_image`、テキストは実行の標準出力で受け取る。
+    画像はファイルの読み取り（画像として返す道具）、テキストは実行の出力で受け取る。
 
 どの下書きを作るか:
 
