@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""Helpers for proofreading an audiveris-native MusicXML against the score image.
+"""Helpers for proofreading an OMR draft (LEGATO 2 or audiveris-native MusicXML) against the score image.
 
 Standard library only (cropping uses Pillow when present, else ImageMagick).
 
   scoretool.py pages    SCORE.pdf OUT.png [--dpi 30] [--cols 8]
-  scoretool.py summary  SCORE.musicxml [--part P1] [--measures 3-8]
+  scoretool.py summary  SCORE.musicxml [--part P1] [--measures 3-8] [--system N]
   scoretool.py systems  SCORE.musicxml [--part P1] [--printed 0,5,10,...] [--last N]
   scoretool.py check    SCORE.musicxml
+  scoretool.py diff     A.musicxml B.musicxml [--brief]
   scoretool.py crops    DEBUG_DIR OUT_DIR IMAGE... [--split N] [--pad K]
+  scoretool.py zoom     SYSTEMS_DIR OUT_DIR [--split N] [--score DRAFT.musicxml]
   scoretool.py extract  SCORE.musicxml --measures 3-4 [--part P1]
   scoretool.py replace  SCORE.musicxml --part P1 --measure 3 FRAGMENT.xml [-o OUT]
   scoretool.py insert   SCORE.musicxml --part P1 --after 3 FRAGMENT.xml [-o OUT]
   scoretool.py delete   SCORE.musicxml --part P1 --measure 3 [-o OUT]
+  scoretool.py graft    SCORE.musicxml --part P3 --measure 37 [--staff 1] OTHER.musicxml
+                        --from-part P4 --from-measure 81 [--from-staff N] [-o OUT]
   scoretool.py split    SCORE.musicxml --measure 3 --at 2 [--part P1] [-o OUT]
   scoretool.py merge    SCORE.musicxml --measure 3 [--part P1] [-o OUT]
   scoretool.py renumber SCORE.musicxml [-o OUT]
@@ -200,7 +204,7 @@ def cmd_summary(args):
     names = part_names(root)
     rng = parse_range(args.measures)
     title = root.findtext("work/work-title") or root.findtext("movement-title") or ""
-    if not args.part and rng is None:
+    if not args.part and rng is None and not args.system:
         print(f"title: {title}")
         for c in root.findall("identification/creator"):
             print(f"{c.get('type')}: {c.text}")
@@ -213,7 +217,7 @@ def cmd_summary(args):
         for m in part.findall("measure"):
             if m.find("print[@new-system='yes']") is not None or system == 0:
                 system += 1
-            if not in_range(m, rng):
+            if not in_range(m, rng) or (args.system and system != args.system):
                 continue
             head = [f"{pid} m{m.get('number')}", f"S{system}"]
             if m.get("implicit") == "yes":
@@ -258,7 +262,7 @@ def cmd_summary(args):
                     body = "+".join(pitches)
                     if len(pitches) > 1:
                         body = f"<{body}>"
-                    toks.append(("g:" if grace else "") + body + ":" + suf)
+                    toks.append(("g:" if grace else "") + body + (":" + suf if suf != "?" else ""))
                 print(f"  st{key[0]} v{key[1]}: " + " ".join(toks))
             for line in lines:
                 print(line)
@@ -282,11 +286,11 @@ def cmd_systems(args):
     systems = systems_of(part)
     printed = [int(x) for x in args.printed.split(",")] if args.printed else None
     if printed and len(printed) != len(systems):
-        print(f"note: {len(printed)} printed numbers for {len(systems)} OMR systems; compared in order "
-              "(if the whole list was given, the OMR split or missed a system)")
+        print(f"note: {len(printed)} printed numbers for {len(systems)} draft systems; compared in order "
+              "(if the whole list was given, the draft split or missed a system)")
     off = 0
     for i, (no, nums) in enumerate(systems):
-        line = f"S{no:02d}: OMR m{nums[0]}-m{nums[-1]} ({len(nums)})"
+        line = f"S{no:02d}: draft m{nums[0]}-m{nums[-1]} ({len(nums)})"
         if printed and i < len(printed):
             first = printed[i]
             last = printed[i + 1] - 1 if i + 1 < len(printed) else args.last
@@ -296,10 +300,10 @@ def cmd_systems(args):
                 off += diff
                 line += f"  image m{first}-m{last} ({want})"
                 if diff:
-                    line += f"  {'+' if diff > 0 else ''}{diff}: OMR has {abs(diff)} measure(s) " \
+                    line += f"  {'+' if diff > 0 else ''}{diff}: draft has {abs(diff)} measure(s) " \
                             f"{'too many (extra barline)' if diff > 0 else 'too few (missed barline)'}"
                 if off:
-                    line += f"; later OMR numbers are off by {off:+d}"
+                    line += f"; later draft numbers are off by {off:+d}"
         print(line)
 
 
@@ -482,6 +486,241 @@ def fmt_beats(d, divisions):
     return str(q.numerator) if q.denominator == 1 else f"{q.numerator}/{q.denominator}"
 
 
+# ---------------------------------------------------------------- comparing
+
+STEP_SEMITONE = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+PC_NAME = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
+
+
+def staff_streams(root):
+    """The sounding notes of every staff, in score order (parts, then staves):
+    [{"label", "part", "staff", "bars": [(measure number, Counter((onset, midi, dur)))]}].
+    Onsets and durations are in quarter notes; rests, grace and cue notes are left out,
+    so voices, divisions and layout do not matter."""
+    from collections import Counter
+    names = part_names(root)
+    out = []
+    for part in root.findall("part"):
+        pid = part.get("id")
+        measures = part.findall("measure")
+        nstaves = max([int(s.text) for s in part.iter("staves") if (s.text or "").isdigit()]
+                      + [int(s.text) for s in part.iter("staff") if (s.text or "").isdigit()] + [1])
+        streams = [[] for _ in range(nstaves)]
+        divisions = 1
+        for m in measures:
+            bars = [Counter() for _ in range(nstaves)]
+            pos = last_onset = Fraction(0)
+            for el in m:
+                if el.tag == "attributes" and el.findtext("divisions"):
+                    divisions = Fraction(el.findtext("divisions"))
+                elif el.tag == "backup":
+                    pos -= Fraction(el.findtext("duration") or 0)
+                elif el.tag == "forward":
+                    pos += Fraction(el.findtext("duration") or 0)
+                elif el.tag == "note":
+                    if el.find("grace") is not None:
+                        continue
+                    d = Fraction(el.findtext("duration") or 0)
+                    if el.find("chord") is not None:
+                        onset = last_onset
+                    else:
+                        onset = last_onset = pos
+                        pos += d
+                    p = el.find("pitch")
+                    if p is None or el.find("cue") is not None:
+                        continue
+                    midi = (12 * (int(p.findtext("octave")) + 1) + STEP_SEMITONE[p.findtext("step")]
+                            + Fraction(p.findtext("alter") or 0))
+                    st = int(el.findtext("staff") or 1)
+                    bars[min(st, nstaves) - 1][(onset / divisions, midi, d / divisions)] += 1
+            for i in range(nstaves):
+                streams[i].append((m.get("number"), bars[i]))
+        name = names.get(pid) or pid
+        for i, bars in enumerate(streams):
+            label = f"{pid} {name}" + (f" st{i + 1}" if nstaves > 1 else "")
+            out.append({"label": label, "part": pid, "staff": i + 1, "bars": bars})
+    return out
+
+
+def fmt_q(q):
+    """Quarter-note amount as 1.5 or 2/3."""
+    if q.denominator == 1:
+        return str(q.numerator)
+    if q.denominator in (2, 4, 8, 16):
+        return f"{float(q):g}"
+    return f"{q.numerator}/{q.denominator}"
+
+
+def fmt_dur(q):
+    for base, name in ((8, "brv"), (4, "w"), (2, "h"), (1, "q"), (Fraction(1, 2), "8"),
+                       (Fraction(1, 4), "16"), (Fraction(1, 8), "32"), (Fraction(1, 16), "64")):
+        for factor, dots in ((1, ""), (Fraction(3, 2), "."), (Fraction(7, 4), "..")):
+            if q == base * factor:
+                return name + dots
+    return fmt_q(q)
+
+
+def fmt_pitch(midi):
+    if midi.denominator != 1:
+        return f"midi{float(midi):g}"
+    midi = int(midi)
+    return f"{PC_NAME[midi % 12]}{midi // 12 - 1}"
+
+
+def describe_bar_diff(a, b, limit=8):
+    """One line on how bar a differs from bar b (Counters of (onset, midi, dur))."""
+    only_a, only_b = a - b, b - a
+    parts = []
+    durs = []
+    for (on, midi, d) in sorted(only_a):
+        match = next((k for k in sorted(only_b) if k[0] == on and k[1] == midi), None)
+        if match:
+            durs.append(f"{fmt_pitch(midi)}@{fmt_q(on)} {fmt_dur(d)} vs {fmt_dur(match[2])}")
+            only_a[(on, midi, d)] -= 1
+            only_b[match] -= 1
+    only_a, only_b = +only_a, +only_b
+
+    def notes(c):
+        items = [f"{fmt_pitch(m)}@{fmt_q(on)}:{fmt_dur(d)}" for on, m, d in sorted(c.elements())]
+        return " ".join(items[:limit]) + (f" …(+{len(items) - limit})" if len(items) > limit else "")
+    if durs:
+        parts.append("dur " + " ".join(durs[:limit]) + (f" …(+{len(durs) - limit})" if len(durs) > limit else ""))
+    if only_a:
+        parts.append("A only " + notes(only_a))
+    if only_b:
+        parts.append("B only " + notes(only_b))
+    return "; ".join(parts)
+
+
+def bar_similarity(a, b):
+    """Jaccard similarity of two bars given as sets; 1 for two empty bars."""
+    if not a and not b:
+        return 1.0
+    return len(a & b) / len(a | b)
+
+
+def align(n, m, sim, gap):
+    """Global alignment of two sequences of length n and m maximizing the summed
+    similarity sim(i, j) of matched pairs, each unmatched item costing gap.
+    Returns [(i or None, j or None)] in order."""
+    score = [[0.0] * (m + 1) for _ in range(n + 1)]
+    move = [[None] * (m + 1) for _ in range(n + 1)]
+    for i in range(1, n + 1):
+        score[i][0], move[i][0] = -gap * i, "a"
+    for j in range(1, m + 1):
+        score[0][j], move[0][j] = -gap * j, "b"
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            best = (score[i - 1][j - 1] + sim(i - 1, j - 1), "ab")
+            best = max(best, (score[i - 1][j] - gap, "a"), (score[i][j - 1] - gap, "b"))
+            score[i][j], move[i][j] = best
+    out, i, j = [], n, m
+    while i or j:
+        mv = move[i][j]
+        if mv == "ab":
+            out.append((i - 1, j - 1))
+            i, j = i - 1, j - 1
+        elif mv == "a":
+            out.append((i - 1, None))
+            i -= 1
+        else:
+            out.append((None, j - 1))
+            j -= 1
+    return out[::-1]
+
+
+def pair_staves(sa, sb):
+    """Pairs of staff indices. In order when the counts agree; otherwise an
+    order-keeping alignment by the similarity of the staves' pitch content."""
+    if len(sa) == len(sb):
+        return [(i, i) for i in range(len(sa))]
+    from collections import Counter
+
+    def hist(s):
+        h = Counter()
+        for _, bar in s["bars"]:
+            for (_, midi, d), k in bar.items():
+                h[midi] += k * d
+        return h
+    ha, hb = [hist(s) for s in sa], [hist(s) for s in sb]
+
+    def cos(i, j):
+        x, y = ha[i], hb[j]
+        num = sum(float(x[k] * y[k]) for k in x)
+        den = (sum(float(v * v) for v in x.values()) * sum(float(v * v) for v in y.values())) ** 0.5
+        return num / den if den else 0.0
+    return [(i, j) for i, j in align(len(sa), len(sb), cos, 0.0) if i is not None and j is not None]
+
+
+def cmd_diff(args):
+    sa, sb = staff_streams(load(args.a)), staff_streams(load(args.b))
+    print(f"A: {args.a}: {len(sa)} staves, bars " + ", ".join(str(len(s["bars"])) for s in sa))
+    print(f"B: {args.b}: {len(sb)} staves, bars " + ", ".join(str(len(s["bars"])) for s in sb))
+    if not sa or not sb:
+        sys.exit("no parts to compare")
+    pairs = pair_staves(sa, sb)
+    if len(sa) != len(sb):
+        print(f"WARNING: staff counts differ ({len(sa)} in A, {len(sb)} in B); paired by content: "
+              + ", ".join(f"{sa[i]['label']} = {sb[j]['label']}" for i, j in pairs))
+        for k, s in enumerate(sa):
+            if k not in {i for i, _ in pairs}:
+                print(f"  A {s['label']}: no counterpart in B")
+        for k, s in enumerate(sb):
+            if k not in {j for _, j in pairs}:
+                print(f"  B {s['label']}: no counterpart in A")
+    na = max(len(sa[i]["bars"]) for i, _ in pairs)
+    nb = max(len(sb[j]["bars"]) for _, j in pairs)
+
+    def bar(s, k):
+        return s["bars"][k][1] if k < len(s["bars"]) else {}
+    if na == nb:
+        bar_pairs = [(k, k) for k in range(na)]
+    else:
+        # one bar = all paired staves together, as a set of (staff, onset, pitch)
+        def keys(streams, side, k):
+            return {(n, on, midi) for n, (i, j) in enumerate(pairs)
+                    for on, midi, _ in bar(streams[(i, j)[side]], k)}
+        ka = [keys(sa, 0, k) for k in range(na)]
+        kb = [keys(sb, 1, k) for k in range(nb)]
+        bar_pairs = align(na, nb, lambda i, j: bar_similarity(ka[i], kb[j]), 0.5)
+        print(f"WARNING: bar counts differ ({na} in A, {nb} in B); bars aligned by content, "
+              "unmatched bars (an extra or missed barline, a multi-measure rest counted differently):")
+        for side, other, s, k in (("A", "B", sa[pairs[0][0]], 0), ("B", "A", sb[pairs[0][1]], 1)):
+            run = []
+            for p in bar_pairs + [(-1, -1)]:
+                if p[1 - k] is None:
+                    run.append(p[k])
+                    continue
+                if run:
+                    first, last = s["bars"][run[0]][0], s["bars"][run[-1]][0]
+                    where = f"m{first}" + (f"-m{last} ({len(run)} bars)" if len(run) > 1 else "")
+                    print(f"  {side} {where}: no counterpart in {other}")
+                    run = []
+
+    def num(s, k):
+        return s["bars"][k][0]
+    shifted = any(num(sa[pairs[0][0]], x) != num(sb[pairs[0][1]], y)
+                  for x, y in bar_pairs if x is not None and y is not None)
+    compared = [(x, y) for x, y in bar_pairs if x is not None and y is not None]
+    any_bad = set()
+    for i, j in pairs:
+        a, b = sa[i], sb[j]
+        bad = [(x, y) for x, y in compared if bar(a, x) != bar(b, y)]
+
+        def label(x, y):
+            return f"m{num(a, x)}" + (f"(B m{num(b, y)})" if num(a, x) != num(b, y) else "")
+        print(f"\n{a['label']}  vs  {b['label']}: {len(bad)} of {len(compared)} bars differ")
+        if bad:
+            print("  " + " ".join(label(x, y) for x, y in bad))
+        if not args.brief:
+            for x, y in bad:
+                print(f"  {label(x, y)}: {describe_bar_diff(bar(a, x), bar(b, y))}")
+        any_bad.update(bad)
+    print(f"\nbars that differ in any staff: {len(any_bad)} of {len(compared)} compared"
+          + (" (numbers are A's; B's in parentheses where they differ)" if shifted else ""))
+    return 0
+
+
 # ---------------------------------------------------------------- cropping
 
 def staff_bounds(staff, x0, x1):
@@ -590,6 +829,130 @@ def cmd_crops(args):
         pieces = ", ".join(p["file"] for p in e["pieces"])
         print(f"{e['file']}: page {e['page']}, {e['staves']} staves, "
               f"{e['measures_detected']} measures detected" + (f" -> {pieces}" if pieces else ""))
+
+
+def find_staves(gray):
+    """[(top, bottom)] of the five-line staves of a binarized system image
+    (0 = ink), from the rows that are mostly ink, and the interline."""
+    from PIL import Image
+    w, h = gray.size
+    rows = list(gray.resize((1, h), Image.BOX).tobytes())
+    lines, run = [], []
+    for y, v in enumerate(rows + [255]):
+        if v < 255 * 0.5:          # more than half of the row is ink
+            run.append(y)
+        elif run:
+            lines.append((run[0] + run[-1]) / 2)
+            run = []
+    if len(lines) < 5:
+        return [], 0
+    gaps = sorted(b - a for a, b in zip(lines, lines[1:]))
+    inter = gaps[len(gaps) // 2]
+    staves, group = [], [lines[0]]
+    for a, b in zip(lines, lines[1:]):
+        if b - a > 1.6 * inter:
+            staves.append(group)
+            group = []
+        group.append(b)
+    staves.append(group)
+    return [(int(g[0]), int(g[-1]) + 1) for g in staves if len(g) >= 4], inter
+
+
+def find_barlines(gray, staves, inter):
+    """x positions of the barlines: columns that are ink over the full height of every staff."""
+    from PIL import Image
+    w, _ = gray.size
+    dark = [True] * w
+    for top, bottom in staves:
+        cols = gray.crop((0, top, w, bottom)).resize((w, 1), Image.BOX).tobytes()
+        dark = [d and v < 255 * 0.15 for d, v in zip(dark, cols)]
+    bars, run = [], []
+    for x, d in enumerate(dark + [False]):
+        if d:
+            run.append(x)
+        elif run:
+            if bars and run[0] - bars[-1][1] <= inter:   # thick or double barline
+                bars[-1] = (bars[-1][0], run[-1])
+            else:
+                bars.append((run[0], run[-1]))
+            run = []
+
+    def ink(x0, x1, top, bottom):
+        x0, x1 = max(0, int(x0)), min(w, int(x1))
+        if x1 <= x0:
+            return 0.0
+        data = gray.crop((x0, top, x1, bottom)).tobytes()
+        return data.count(0) / len(data)
+    # Next to a barline the staff is nearly blank (staff lines only); next to the
+    # stacked digits of a time signature, which also cross the whole staff, it is not.
+    return [(x0, x1) for x0, x1 in bars
+            if all(max(ink(x0 - 0.6 * inter, x0 - 0.15 * inter, t, b),
+                       ink(x1 + 0.15 * inter, x1 + 0.6 * inter, t, b)) < 0.4 for t, b in staves)]
+
+
+def cmd_zoom(args):
+    """Zoomed views of N measures from system images without Audiveris debug output
+    (e.g. LEGATO's systems/NNN.png), splitting at barlines found in the image."""
+    try:
+        from PIL import Image
+    except ImportError:
+        sys.exit("zoom needs Pillow (pip install pillow)")
+    files = sorted(f for f in os.listdir(args.systems) if re.fullmatch(r"\d+\.png", f))
+    if not files:
+        sys.exit(f"no NNN.png system images in {args.systems}")
+    drafted = None
+    if args.score:
+        part = load(args.score).find("part")
+        drafted = [len(nums) for _, nums in systems_of(part)] if part is not None else None
+        if drafted and len(drafted) != len(files):
+            print(f"note: {len(files)} system images, {len(drafted)} systems in {args.score}")
+    os.makedirs(args.out, exist_ok=True)
+    index = []
+    for k, f in enumerate(files, 1):
+        with Image.open(os.path.join(args.systems, f)) as im:
+            gray = im.convert("L")
+        ink = gray.point(lambda p: 0 if p < 160 else 255)
+        staves, inter = find_staves(ink)
+        name = f"S{k:02d}.png"
+        gray.save(os.path.join(args.out, name), optimize=True)
+        entry = {"system": k, "image": os.path.join(args.systems, f), "file": name,
+                 "staves": len(staves), "measures_detected": 0, "pieces": []}
+        if not staves:
+            print(f"{name}: no staves found; look at the whole system")
+            index.append(entry)
+            continue
+        bars = find_barlines(ink, staves, inter)
+        w, h = gray.size
+        # left end of the staff lines: the start of the first measure (with the clef etc.)
+        top_line = list(ink.crop((0, staves[0][0], w, staves[0][0] + 1)).tobytes())
+        left = next((x for x, v in enumerate(top_line) if v == 0), 0)
+        edges = [b[0] for b in bars]
+        if not edges or edges[0] - left > 2 * inter:
+            edges = [left] + edges
+        measures = max(0, len(edges) - 1)
+        entry["measures_detected"] = measures
+        y0 = max(0, int(staves[0][0] - args.pad * inter))
+        y1 = min(h, int(staves[-1][1] + args.pad * inter))
+        upscale = args.upscale or (2 if inter < 16 else 1)
+        if args.split:
+            for a in range(0, measures, args.split):
+                b = min(measures, a + args.split)
+                box = (max(0, int(edges[a] - inter)), y0, min(w, int(edges[b] + inter)), y1)
+                piece = f"S{k:02d}-{a + 1}-{b}.png"
+                c = gray.crop(box)
+                if upscale > 1:
+                    c = c.resize((c.width * upscale, c.height * upscale), Image.LANCZOS)
+                c.save(os.path.join(args.out, piece), optimize=True)
+                entry["pieces"].append({"file": piece, "measures_in_system": [a + 1, b]})
+        index.append(entry)
+        line = f"{name}: {len(staves)} staves, {measures} measures detected"
+        if drafted and k <= len(drafted) and drafted[k - 1] != measures:
+            line += f" (draft has {drafted[k - 1]}: check the barlines in the image)"
+        if entry["pieces"]:
+            line += " -> " + ", ".join(p["file"] for p in entry["pieces"])
+        print(line)
+    with open(os.path.join(args.out, "index.json"), "w") as fh:
+        json.dump(index, fh, indent=1)
 
 
 # ---------------------------------------------------------------- editing
@@ -826,6 +1189,75 @@ def cmd_merge(args):
     write_checked(args, renumber_text(text))
 
 
+def staff_count(text, pid):
+    p0, p1 = part_span(text, pid)
+    found = [int(x) for x in re.findall(r"<staves>(\d+)</staves>", text[p0:p1])]
+    return max(found + [1])
+
+
+def cmd_graft(args):
+    """Replace the notes of one staff of a measure with the notes of a measure of
+    another file (the other draft), converting divisions, staff and voice numbers."""
+    text = read_text(args.score)
+    nst = staff_count(text, args.part)
+    if nst > 1 and not args.staff:
+        sys.exit(f"part {args.part} has {nst} staves: give --staff")
+    staff = args.staff or 1
+    s, e = measure_span(text, args.part, args.measure)
+    m = ET.fromstring(text[s:e])
+    div_t = divisions_at(text, args.part, args.measure)
+    src = read_text(args.source)
+    ss, se = measure_span(src, args.from_part, args.from_measure)
+    div_s = divisions_at(src, args.from_part, args.from_measure)
+    factor = Fraction(div_t, div_s)
+
+    def on_staff(el, n):
+        return int(el.findtext("staff") or 1) == n
+
+    items, _ = timed_items(m)
+    keep = [(o, el) for o, el in items
+            if not (el.tag == "note" and (nst == 1 or on_staff(el, staff)))]
+    used = {el.findtext("voice") for _, el in keep if el.tag == "note"}
+    src_items, _ = timed_items(ET.fromstring(src[ss:se]))
+    voices, grafted = {}, []
+    for o, el in src_items:
+        if el.tag != "note" or (args.from_staff and not on_staff(el, args.from_staff)):
+            continue
+        onset, d = o * factor, int(el.findtext("duration") or 0) * factor
+        if onset.denominator != 1 or d.denominator != 1:
+            sys.exit(f"divisions {div_s} -> {div_t}: durations do not convert exactly; "
+                     f"set <divisions> of {args.part} to a multiple of {div_s} first")
+        if el.find("duration") is not None:
+            el.find("duration").text = str(d)
+        v = el.findtext("voice") or "1"
+        if v not in voices:
+            n = 1 + 4 * (staff - 1) if nst > 1 else 1
+            while str(n) in used or str(n) in voices.values():
+                n += 1
+            voices[v] = str(n)
+        if el.find("voice") is None:
+            ET.SubElement(el, "voice")
+        el.find("voice").text = voices[v]
+        for st in el.findall("staff"):
+            el.remove(st)
+        if nst > 1:
+            st = ET.Element("staff")
+            st.text = str(staff)
+            later = [i for i, c in enumerate(el) if c.tag in ("beam", "notations", "lyric", "play", "listen")]
+            el.insert(later[0] if later else len(el), st)
+        grafted.append((int(onset), el))
+    tail = next((i for i, (_, el) in enumerate(keep)
+                 if el.tag == "barline" and el.get("location") == "right"), len(keep))
+    items = keep[:tail] + grafted + keep[tail:]
+    text = text[:s] + measure_xml(rebuild_measure(dict(m.attrib), items)) + text[e:]
+    print(f"{args.part} m{args.measure}" + (f" staff {staff}" if nst > 1 else "")
+          + f": {len(grafted)} note(s) from {args.from_part} m{args.from_measure}"
+          + (f" staff {args.from_staff}" if args.from_staff else "")
+          + (f" (divisions {div_s} -> {div_t})" if div_s != div_t else "")
+          + "; clef changes, directions and ties into the neighbouring measures are not copied")
+    write_checked(args, text)
+
+
 # ---------------------------------------------------------------- main
 
 def main():
@@ -838,6 +1270,7 @@ def main():
     p.add_argument("score")
     p.add_argument("--part")
     p.add_argument("--measures", help="e.g. 3-8")
+    p.add_argument("--system", type=int, help="only the measures of system N (the S<n> labels)")
     p.set_defaults(func=cmd_summary)
 
     p = sub.add_parser("pages", help="contact sheet of a PDF's pages (to find a part or movement)")
@@ -861,6 +1294,13 @@ def main():
     p.add_argument("score")
     p.set_defaults(func=cmd_check)
 
+    p = sub.add_parser("diff", help="compare two drafts bar by bar and staff by staff (onset, pitch and "
+                                    "duration of the sounding notes) and list the bars that differ")
+    p.add_argument("a", help="first MusicXML (A), e.g. the LEGATO draft")
+    p.add_argument("b", help="second MusicXML (B), e.g. the Audiveris draft")
+    p.add_argument("--brief", action="store_true", help="only the lists of differing bars")
+    p.set_defaults(func=cmd_diff)
+
     p = sub.add_parser("crops", help="crop the original page images per system (and per N measures) "
                                      "using audiveris-native --debug output")
     p.add_argument("debug", help="the --debug directory")
@@ -870,6 +1310,16 @@ def main():
     p.add_argument("--pad", type=float, default=6, help="margin above/below the system in interlines")
     p.add_argument("--upscale", type=int, default=0, help="zoom factor for measure crops (default: auto)")
     p.set_defaults(func=cmd_crops)
+
+    p = sub.add_parser("zoom", help="per-system and per-N-measure views from system images "
+                                    "(LEGATO's systems/NNN.png), split at barlines found in the image")
+    p.add_argument("systems", help="directory of system images 001.png, 002.png, ... in reading order")
+    p.add_argument("out", help="output directory (S01.png, S01-1-2.png, ..., index.json)")
+    p.add_argument("--split", type=int, default=2, help="measures per zoomed crop (0: none, default 2)")
+    p.add_argument("--pad", type=float, default=6, help="margin above/below the staves in interlines")
+    p.add_argument("--upscale", type=int, default=0, help="zoom factor for measure crops (default: auto)")
+    p.add_argument("--score", help="the draft MusicXML: compare the measures found per system with it")
+    p.set_defaults(func=cmd_zoom)
 
     p = sub.add_parser("extract", help="print the raw <measure> XML of a measure range")
     p.add_argument("score")
@@ -891,6 +1341,20 @@ def main():
             p.add_argument("fragment", help="file with <measure> element(s), or - for stdin")
         p.add_argument("-o", "--output", help="write here instead of overwriting SCORE")
         p.set_defaults(func={"replace": cmd_replace, "insert": cmd_insert, "delete": cmd_delete}[name])
+
+    p = sub.add_parser("graft", help="replace the notes of one measure (one staff of it with --staff) "
+                                     "with those of a measure of another draft, converting divisions, "
+                                     "staff and voice numbers")
+    p.add_argument("score")
+    p.add_argument("--part", required=True)
+    p.add_argument("--measure", required=True)
+    p.add_argument("--staff", type=int, help="staff of a multi-staff part to replace (required there)")
+    p.add_argument("source", help="the other MusicXML (e.g. the Audiveris draft)")
+    p.add_argument("--from-part", required=True)
+    p.add_argument("--from-measure", required=True)
+    p.add_argument("--from-staff", type=int, help="take only this staff of a multi-staff source part")
+    p.add_argument("-o", "--output")
+    p.set_defaults(func=cmd_graft)
 
     p = sub.add_parser("split", help="split a measure in two at a position (barline missed by the OMR); "
                                      "all parts unless --part, then renumber")

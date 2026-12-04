@@ -10,7 +10,7 @@ P2 m3 S2 key=-4 time=3/4 staves=2 clef1=G2 clef2=F4
 
 | 記法 | 意味 |
 |---|---|
-| `P2 m3 S2` | パート P2 の小節番号 3、段 S2（`crops` の `S02*.png`） |
+| `P2 m3 S2` | パート P2 の小節番号 3、段 S2（`zoom` / `crops` の `S02*.png`。LEGATO なら `systems/002.png`） |
 | `key=-4` | 調号（fifths: 正=♯の数、負=♭の数） |
 | `time=3/4(common)` | 拍子（括弧は記号 common / cut） |
 | `clef1=G2`, `F4`, `C3`, `G2-1` | 五線番号ごとの音部記号（記号・線、末尾はオクターブ変化） |

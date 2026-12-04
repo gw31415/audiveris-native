@@ -11,7 +11,8 @@ audiveris-native --help
 - 歌詞・タイトル・発想記号の読み取りには Tesseract（任意）:
   `apt install tesseract-ocr tesseract-ocr-deu`、`brew install tesseract tesseract-lang` など。
   無ければそれらの無い MusicXML になる（このスキルでは画像から補う）。
-- `scoretool.py crops` には Pillow（`pip install pillow`）か ImageMagick（`convert`/`magick`）。
+- `scoretool.py crops` には Pillow（`pip install pillow`）か ImageMagick（`convert`/`magick`）。`zoom` には Pillow。
+- LEGATO 2（主の下書き）の導入は [legato.md](legato.md)。
 - PDF を扱うなら poppler（`pdftoppm`）。
 
 インストールせずに使うなら、リポジトリを clone して `cargo build --release` し、

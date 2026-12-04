@@ -38,7 +38,16 @@ MusicXML を参考データとして小節ごとに照合・修正させるエ�
 VPS などに置いた CLI を dev-session-mcp などのシェル系 MCP 経由で使います
 （[リモートでの使い方](skills/score-transcription/references/remote.md)）。
 補助スクリプト `skills/score-transcription/scripts/scoretool.py` は単体でも使えます
-（PDF のページ一覧、小節ごとの要約、印刷された小節番号との段ごとの照合、拍の過不足の検査、段・小節ごとの画像切り出し、小節単位の差し替え、小節の分割・結合）。
+（PDF のページ一覧、小節ごとの要約、印刷された小節番号との段ごとの照合、拍の過不足の検査、段・小節ごとの画像切り出し、小節単位の差し替え、小節の分割・結合、2 つの下書きの小節ごとの比較）。
+
+### LEGATO 2 との併用（スキル 0.3.0〜）
+
+スキルは OMR モデル [LEGATO 2](https://arxiv.org/abs/2607.05769) の出力を主の下書きにします。段と小節数の構造が
+信頼できるためです。本 CLI の出力は補助の下書きで、両方を作ると `scoretool.py diff` で 2 つが食い違う小節が分かり、
+そこを重点的に画像と照合します（ピアノが一方で 1 パート 2 五線、他方で 2 パートでも対応づけます）。本 CLI だけを使う
+従来の流れは、LEGATO 2 を使えないとき（重みを取得できない、時間が無い、歌詞が要る）の代わりとして残っています。
+LEGATO 2 の重みは Hugging Face で利用条件への同意が必要で、CPU では 1 段あたり 40 秒ほどかかります
+（[導入と注意点](skills/score-transcription/references/legato.md)）。
 
 ## 処理の流れ（Audiveris の各 step と対応）
 
