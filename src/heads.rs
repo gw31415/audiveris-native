@@ -10,9 +10,10 @@
 use crate::beams::{Beam, Ledger};
 use crate::binary::{Bitmap, Rect, chamfer_distance};
 use crate::grid::System;
+use crate::par;
 use crate::scale::Scale;
 use crate::staff::Staff;
-use crate::template::{self, BLACK, HeadShape, Template, UNKNOWN, WHITE};
+use crate::template::{self, BLACK, CellSums, HeadShape, Template, UNKNOWN, WHITE};
 
 const MAX_DISTANCE_HIGH: f64 = 0.5;
 const MAX_DISTANCE_LOW: f64 = 0.40;
@@ -70,11 +71,10 @@ impl Catalog {
 }
 
 /// Measure the typical black head width and derive the head point size
-/// (Audiveris BlackHeadSizer / HeadSeedScale).
-pub fn head_point_size(nostaff: &Bitmap, scale: &Scale) -> i32 {
+/// (Audiveris BlackHeadSizer / HeadSeedScale). `hr` and `vr` are the
+/// horizontal and vertical run lengths of the staff-free image.
+pub fn head_point_size(hr: &[u16], vr: &[u16], scale: &Scale) -> i32 {
     let il = scale.interline as f64;
-    let hr = nostaff.horizontal_run_lengths();
-    let vr = nostaff.vertical_run_lengths();
     let mut hist = vec![0u64; (3.0 * il) as usize + 2];
     for i in 0..hr.len() {
         let (h, v) = (hr[i] as f64, vr[i] as f64);
@@ -103,7 +103,7 @@ pub fn head_point_size(nostaff: &Bitmap, scale: &Scale) -> i32 {
 }
 
 pub struct Cells {
-    pub data: Vec<u8>,
+    pub sums: CellSums,
     pub w: i32,
     pub h: i32,
     pub dist: Vec<i32>,
@@ -114,6 +114,8 @@ pub fn build_cells(
     bin: &Bitmap,
     removed: &Bitmap,
     nostaff: &Bitmap,
+    hr: &[u16],
+    vr: &[u16],
     ledgers: &[Ledger],
     scale: &Scale,
 ) -> Cells {
@@ -141,8 +143,6 @@ pub fn build_cells(
         }
     }
     // Stem seeds: thin vertical sticks long enough.
-    let vr = nostaff.vertical_run_lengths();
-    let hr = nostaff.horizontal_run_lengths();
     let min_len = (1.5 * scale.interline as f64) as u16;
     let max_w = (scale.max_stem + 1) as u16;
     for i in 0..w * h {
@@ -155,7 +155,7 @@ pub fn build_cells(
         known_black.data[i] = data[i] == BLACK;
     }
     Cells {
-        data,
+        sums: CellSums::new(&data, w, h),
         w: w as i32,
         h: h as i32,
         dist: chamfer_distance(&known_black),
@@ -167,7 +167,7 @@ struct Scan {
     x_from: i32,
     x_to: i32,
     open_dir: Option<i32>,
-    y: Box<dyn Fn(i32) -> i32>,
+    y: Box<dyn Fn(i32) -> i32 + Send + Sync>,
 }
 
 pub fn detect(
@@ -238,10 +238,9 @@ pub fn detect(
         });
     }
 
-    let mut heads: Vec<Head> = Vec::new();
-    let mut smalls: Vec<Head> = Vec::new();
     let small_black = &catalog.small[0];
-    for scan in &scans {
+    let scanned = par::map(scans.len(), |k| {
+        let scan = &scans[k];
         let y_offsets: Vec<i32> = match scan.open_dir {
             Some(dir) => {
                 let mut v = vec![0, dir, -dir];
@@ -270,7 +269,7 @@ pub fn detect(
             // Small (grace) black heads.
             let mut best: Option<(f64, i32)> = None;
             for &dy in &y_offsets {
-                let d = small_black.evaluate(&cells.data, cells.w, cells.h, x0, y0 + dy);
+                let d = small_black.evaluate(&cells.sums, x0, y0 + dy);
                 if d <= MAX_DISTANCE_SMALL && best.is_none_or(|b| d < b.0) {
                     best = Some((d, y0 + dy));
                 }
@@ -297,7 +296,7 @@ pub fn detect(
                     {
                         continue;
                     }
-                    let d = t.evaluate(&cells.data, cells.w, cells.h, x0, y);
+                    let d = t.evaluate(&cells.sums, x0, y);
                     if d <= MAX_DISTANCE_LOW && best.is_none_or(|b| d < b.0) {
                         best = Some((d, y));
                     }
@@ -306,9 +305,7 @@ pub fn detect(
                 let mut shape = t.shape;
                 if shape == HeadShape::Black {
                     let void = catalog.get(HeadShape::Void);
-                    if void.hole_white_ratio(&cells.data, cells.w, cells.h, x0, y)
-                        >= MIN_HOLE_WHITE_RATIO
-                    {
+                    if void.hole_white_ratio(&cells.sums, x0, y) >= MIN_HOLE_WHITE_RATIO {
                         shape = HeadShape::Void;
                     }
                 }
@@ -333,16 +330,13 @@ pub fn detect(
                 // A small (cue / grace) head matching better is not a standard head:
                 // it is left to the symbol classifier (grace notes).
                 if !shape.stemless()
-                    && catalog
-                        .get(shape)
-                        .fore_black_ratio(&cells.data, cells.w, cells.h, x0, y)
-                        < 0.8
+                    && catalog.get(shape).fore_black_ratio(&cells.sums, x0, y) < 0.8
                 {
                     let mut best_small: Option<(f64, i32, i32)> = None;
                     for st in &catalog.small {
                         for sx in x0 - 2..=x0 + il / 2 {
                             for sy in y - 2..=y + 2 {
-                                let ds = st.evaluate(&cells.data, cells.w, cells.h, sx, sy);
+                                let ds = st.evaluate(&cells.sums, sx, sy);
                                 if best_small.is_none_or(|b| ds < b.0) {
                                     best_small = Some((ds, sx, sy));
                                 }
@@ -371,16 +365,23 @@ pub fn detect(
             anchors.push(h.bounds.cx());
             kept.push(h);
         }
-        heads.extend(kept);
         found_small.sort_by(|a, b| b.grade.partial_cmp(&a.grade).unwrap());
+        let mut kept_small: Vec<Head> = Vec::new();
         let mut anchors: Vec<f64> = Vec::new();
         for h in found_small {
             if anchors.iter().any(|&ax| (h.bounds.cx() - ax).abs() <= max_dx as f64) {
                 continue;
             }
             anchors.push(h.bounds.cx());
-            smalls.push(h);
+            kept_small.push(h);
         }
+        (kept, kept_small)
+    });
+    let mut heads: Vec<Head> = Vec::new();
+    let mut smalls: Vec<Head> = Vec::new();
+    for (kept, kept_small) in scanned {
+        heads.extend(kept);
+        smalls.extend(kept_small);
     }
     (heads, smalls)
 }

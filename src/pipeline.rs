@@ -10,6 +10,7 @@ use crate::binary::{self, Bitmap, Rect};
 use crate::grid::{self, System};
 use crate::header::{self, Header};
 use crate::heads::{self, Catalog, Head};
+use crate::par;
 use crate::scale::{self, Scale};
 use crate::staff::{self, Staff};
 use crate::stems::{self, Stem};
@@ -63,11 +64,10 @@ pub fn process(path: &Path, verbose: bool, languages: &str) -> Result<Sheet, Str
         &t,
         format!("GRID {} staves, {} systems", staves.len(), systems.len()),
     );
-    let mut headers = Vec::new();
-    for s in staves.iter_mut() {
-        let hd = header::recognize(&nostaff, s, &scale);
+    let headers: Vec<Header> =
+        par::map(staves.len(), |i| header::recognize(&nostaff, &staves[i], &scale));
+    for (s, hd) in staves.iter_mut().zip(&headers) {
         s.header_stop = hd.stop;
-        headers.push(hd);
     }
     // Bars found inside the headers (e.g. time signature digits) are not measure boundaries.
     let mut systems = systems;
@@ -83,10 +83,12 @@ pub fn process(path: &Path, verbose: bool, languages: &str) -> Result<Sheet, Str
     }
     log(verbose, &t, "HEADERS".into());
     let beams = beams::detect(&nostaff, &scale);
-    let mut ledgers = Vec::new();
-    for si in 0..staves.len() {
-        ledgers.extend(beams::ledgers(&nostaff, &staves, si, &scale));
-    }
+    let ledgers: Vec<Ledger> = par::map(staves.len(), |si| {
+        beams::ledgers(&nostaff, &staves, si, &scale)
+    })
+    .into_iter()
+    .flatten()
+    .collect();
     log(
         verbose,
         &t,
@@ -96,8 +98,10 @@ pub fn process(path: &Path, verbose: bool, languages: &str) -> Result<Sheet, Str
             ledgers.len()
         ),
     );
-    let catalog = Catalog::new(heads::head_point_size(&nostaff, &scale));
-    let cells = heads::build_cells(&bin, &removed, &nostaff, &ledgers, &scale);
+    let hr = nostaff.horizontal_run_lengths();
+    let vr = nostaff.vertical_run_lengths();
+    let catalog = Catalog::new(heads::head_point_size(&hr, &vr, &scale));
+    let cells = heads::build_cells(&bin, &removed, &nostaff, &hr, &vr, &ledgers, &scale);
     let mut candidates = Vec::new();
     let mut smalls = Vec::new();
     for sys in &systems {
@@ -157,9 +161,14 @@ pub fn process(path: &Path, verbose: bool, languages: &str) -> Result<Sheet, Str
     let residual = symbols::residual(
         &nostaff, &heads, &catalog, &stems, &beams, &ledgers, &systems, &staves, &items, &scale,
     );
-    let words = crate::text::ocr(&residual, languages);
+    // Texts and symbols only read the residual: both at once.
+    let (words, mut symbols) = std::thread::scope(|s| {
+        let ocr = s.spawn(|| crate::text::ocr(&residual, languages));
+        let symbols = symbols::recognize(&residual, &staves, &scale);
+        let words = ocr.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+        (words, symbols)
+    });
     log(verbose, &t, format!("TEXTS {} words", words.len()));
-    let mut symbols = symbols::recognize(&residual, &staves, &scale);
     let (slurs, slur_mask) = crate::curves::slurs(&residual, &heads, &stems, &grace_heads, &staves, &symbols, &words, &scale);
     // Dots and rest bars read from pieces of a slur or tie belong to it.
     symbols.retain(|y| {

@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+use crate::par;
+
 /// Binary raster, row-major, `true` = black (foreground).
 #[derive(Clone)]
 pub struct Bitmap {
@@ -91,47 +93,51 @@ impl Bitmap {
 
     /// Per-pixel vertical run length (0 for white pixels).
     pub fn vertical_run_lengths(&self) -> Vec<u16> {
+        let w = self.width;
         let mut out = vec![0u16; self.data.len()];
-        for x in 0..self.width {
-            let mut y = 0;
-            while y < self.height {
-                if self.data[y * self.width + x] {
-                    let s = y;
-                    while y < self.height && self.data[y * self.width + x] {
-                        y += 1;
-                    }
-                    let len = (y - s).min(u16::MAX as usize) as u16;
-                    for yy in s..y {
-                        out[yy * self.width + x] = len;
-                    }
-                } else {
-                    y += 1;
+        // Downwards: the count of black pixels so far in the run.
+        for y in 0..self.height {
+            for i in y * w..(y + 1) * w {
+                if self.data[i] {
+                    let above = if y > 0 { out[i - w] } else { 0 };
+                    out[i] = above.saturating_add(1);
+                }
+            }
+        }
+        // Upwards: the count at the bottom of each run is its length.
+        for y in (0..self.height.saturating_sub(1)).rev() {
+            for i in y * w..(y + 1) * w {
+                if self.data[i] && self.data[i + w] {
+                    out[i] = out[i + w];
                 }
             }
         }
         out
     }
 
+    /// Per-pixel horizontal run length (0 for white pixels).
     pub fn horizontal_run_lengths(&self) -> Vec<u16> {
+        let width = self.width;
         let mut out = vec![0u16; self.data.len()];
-        for y in 0..self.height {
-            let row = &self.data[y * self.width..(y + 1) * self.width];
-            let mut x = 0;
-            while x < self.width {
-                if row[x] {
-                    let s = x;
-                    while x < self.width && row[x] {
+        par::rows(&mut out, width, |first, band| {
+            for (dy, line) in band.chunks_mut(width).enumerate() {
+                let y = first + dy;
+                let row = &self.data[y * width..(y + 1) * width];
+                let mut x = 0;
+                while x < width {
+                    if row[x] {
+                        let s = x;
+                        while x < width && row[x] {
+                            x += 1;
+                        }
+                        let len = (x - s).min(u16::MAX as usize) as u16;
+                        line[s..x].fill(len);
+                    } else {
                         x += 1;
                     }
-                    let len = (x - s).min(u16::MAX as usize) as u16;
-                    for v in &mut out[y * self.width + s..y * self.width + x] {
-                        *v = len;
-                    }
-                } else {
-                    x += 1;
                 }
             }
-        }
+        });
         out
     }
 
@@ -201,58 +207,91 @@ impl Rect {
     }
 }
 
+/// Gray level of an RGBA pixel composited on white.
+fn composite_gray(r: u8, g: u8, b: u8, a: u8) -> u8 {
+    let lum = 0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64;
+    let a = a as f64 / 255.0;
+    (lum * a + 255.0 * (1.0 - a)).round().clamp(0.0, 255.0) as u8
+}
+
 /// Load any supported image file as 8-bit gray (alpha composited on white).
 pub fn load_gray(path: &Path) -> Result<(usize, usize, Vec<u8>), String> {
     let img = image::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let rgba = img.to_rgba8();
+    let rgba = match img {
+        // Compositing keeps every level of an opaque gray image.
+        image::DynamicImage::ImageLuma8(g) => {
+            let (w, h) = (g.width() as usize, g.height() as usize);
+            return Ok((w, h, g.into_raw()));
+        }
+        other => other.into_rgba8(),
+    };
     let (w, h) = (rgba.width() as usize, rgba.height() as usize);
-    let mut gray = Vec::with_capacity(w * h);
-    for p in rgba.pixels() {
-        let [r, g, b, a] = p.0;
-        let lum = 0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64;
-        let a = a as f64 / 255.0;
-        gray.push((lum * a + 255.0 * (1.0 - a)).round().clamp(0.0, 255.0) as u8);
-    }
+    let raw: &[u8] = rgba.as_raw();
+    let mut gray = vec![0u8; w * h];
+    par::rows(&mut gray, w, |first, band| {
+        for (v, p) in band.iter_mut().zip(raw[first * w * 4..].chunks_exact(4)) {
+            *v = composite_gray(p[0], p[1], p[2], p[3]);
+        }
+    });
     Ok((w, h, gray))
 }
 
 /// Audiveris AdaptiveFilter: 37x37 window, threshold = 0.7*mean + 0.9*stddev,
 /// pixel is black when value <= threshold.
 pub fn binarize(width: usize, height: usize, gray: &[u8]) -> Bitmap {
-    let stride = width + 1;
-    let mut sums = vec![0u64; stride * (height + 1)];
-    let mut squares = vec![0u64; stride * (height + 1)];
-    for y in 0..height {
-        let mut rs = 0u64;
-        let mut rq = 0u64;
-        for x in 0..width {
-            let v = gray[y * width + x] as u64;
-            rs += v;
-            rq += v * v;
-            let i = (y + 1) * stride + x + 1;
-            sums[i] = sums[i - stride] + rs;
-            squares[i] = squares[i - stride] + rq;
-        }
-    }
     let mut out = Bitmap::new(width, height);
-    for y in 0..height {
-        let y1 = y.saturating_sub(18);
-        let y2 = (y + 19).min(height);
-        for x in 0..width {
-            let x1 = x.saturating_sub(18);
-            let x2 = (x + 19).min(width);
-            let area = ((x2 - x1) * (y2 - y1)) as f64;
-            let rect = |a: &[u64]| {
-                (a[y2 * stride + x2] + a[y1 * stride + x1]
-                    - a[y1 * stride + x2]
-                    - a[y2 * stride + x1]) as f64
-                    / area
-            };
-            let mean = rect(&sums);
-            let std = (rect(&squares) - mean * mean).abs().sqrt();
-            out.data[y * width + x] = (gray[y * width + x] as f64) <= 0.7 * mean + 0.9 * std;
+    par::rows(&mut out.data, width, |first, band| {
+        // Per column, the sums of v and v*v over the window rows.
+        let mut sums = vec![0u32; width];
+        let mut squares = vec![0u32; width];
+        let row = |y: usize| &gray[y * width..(y + 1) * width];
+        for y in first.saturating_sub(18)..(first + 19).min(height) {
+            for ((s, q), &v) in sums.iter_mut().zip(&mut squares).zip(row(y)) {
+                let v = v as u32;
+                *s += v;
+                *q += v * v;
+            }
         }
-    }
+        for (dy, line) in band.chunks_mut(width).enumerate() {
+            let y = first + dy;
+            // Slide the column sums down from the previous row.
+            if dy > 0 {
+                if y + 18 < height {
+                    for ((s, q), &v) in sums.iter_mut().zip(&mut squares).zip(row(y + 18)) {
+                        let v = v as u32;
+                        *s += v;
+                        *q += v * v;
+                    }
+                }
+                if y >= 19 {
+                    for ((s, q), &v) in sums.iter_mut().zip(&mut squares).zip(row(y - 19)) {
+                        let v = v as u32;
+                        *s -= v;
+                        *q -= v * v;
+                    }
+                }
+            }
+            let rows = (y + 19).min(height) - y.saturating_sub(18);
+            let mut sum: u64 = sums.iter().take(19).map(|&s| s as u64).sum();
+            let mut sq: u64 = squares.iter().take(19).map(|&q| q as u64).sum();
+            for (x, (black, &v)) in line.iter_mut().zip(row(y)).enumerate() {
+                if x > 0 {
+                    if x + 18 < width {
+                        sum += sums[x + 18] as u64;
+                        sq += squares[x + 18] as u64;
+                    }
+                    if x >= 19 {
+                        sum -= sums[x - 19] as u64;
+                        sq -= squares[x - 19] as u64;
+                    }
+                }
+                let area = (((x + 19).min(width) - x.saturating_sub(18)) * rows) as f64;
+                let mean = sum as f64 / area;
+                let std = (sq as f64 / area - mean * mean).abs().sqrt();
+                *black = (v as f64) <= 0.7 * mean + 0.9 * std;
+            }
+        }
+    });
     out
 }
 
@@ -400,4 +439,73 @@ pub fn chamfer_distance(img: &Bitmap) -> Vec<i32> {
         }
     }
     d
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pseudo-random bytes (LCG).
+    fn noise(n: usize) -> Vec<u8> {
+        let mut state = 1u32;
+        (0..n)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8
+            })
+            .collect()
+    }
+
+    /// The adaptive filter, summing each window directly.
+    fn binarize_direct(width: usize, height: usize, gray: &[u8]) -> Vec<bool> {
+        let mut out = Vec::with_capacity(width * height);
+        for y in 0..height {
+            for x in 0..width {
+                let (mut sum, mut sq, mut n) = (0u64, 0u64, 0u64);
+                for v in y.saturating_sub(18)..(y + 19).min(height) {
+                    for u in x.saturating_sub(18)..(x + 19).min(width) {
+                        let p = gray[v * width + u] as u64;
+                        sum += p;
+                        sq += p * p;
+                        n += 1;
+                    }
+                }
+                let area = n as f64;
+                let mean = sum as f64 / area;
+                let std = (sq as f64 / area - mean * mean).abs().sqrt();
+                out.push((gray[y * width + x] as f64) <= 0.7 * mean + 0.9 * std);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn binarize_equals_direct_windows() {
+        for (w, h) in [(90, 70), (10, 5), (1, 1), (50, 3), (3, 50)] {
+            let gray = noise(w * h);
+            assert_eq!(binarize(w, h, &gray).data, binarize_direct(w, h, &gray), "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn opaque_gray_is_unchanged() {
+        for v in 0..=255u8 {
+            assert_eq!(composite_gray(v, v, v, 255), v);
+        }
+    }
+
+    #[test]
+    fn vertical_run_lengths_equal_runs() {
+        let mut img = Bitmap::new(23, 31);
+        for (p, v) in img.data.iter_mut().zip(noise(23 * 31)) {
+            *p = v < 180;
+        }
+        let lengths = img.vertical_run_lengths();
+        for y in 0..31 {
+            for x in 0..23 {
+                let (a, b) = img.vrun_at(x, y);
+                assert_eq!(lengths[(y * 23 + x) as usize] as i32, b - a + 1, "({x}, {y})");
+            }
+        }
+    }
 }

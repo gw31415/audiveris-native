@@ -13,6 +13,7 @@ mod header;
 mod heads;
 mod labels;
 mod musicxml;
+mod par;
 mod pipeline;
 mod rational;
 mod report;
@@ -172,36 +173,44 @@ fn run() -> Result<(), String> {
     let mut book: Option<score::Score> = None;
     let mut state = score::State::default();
     let mut pages = Vec::new();
-    for input in &args.inputs {
-        let sheet = pipeline::process(input, args.verbose, &args.lang)?;
-        let mut page = score::build(&sheet, &mut state);
-        if args.verbose {
-            for note in &page.notes {
-                eprintln!("{}: {note}", input.display());
-            }
-        }
-        pages.push(report::Page {
-            name: input.file_name().map_or(String::new(), |s| s.to_string_lossy().into_owned()),
-            width: sheet.binary.width,
-            height: sheet.binary.height,
-            interline: sheet.scale.interline,
-            systems: sheet.systems.len(),
-            notes: std::mem::take(&mut page.notes),
+    // Pages are recognized a window at a time and assembled in input order.
+    // Step timings need one page at a time.
+    let window = if args.verbose { 1 } else { par::threads() };
+    for inputs in args.inputs.chunks(window) {
+        let sheets = par::map(inputs.len(), |i| {
+            pipeline::process(&inputs[i], args.verbose, &args.lang)
         });
-        if let Some(dir) = &args.debug {
-            let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("page");
-            write_debug(dir, stem, &sheet, &page)?;
-        }
-        match &mut book {
-            None => book = Some(page),
-            Some(b) => {
-                for (i, p) in page.parts.into_iter().enumerate() {
-                    match b.parts.get_mut(i) {
-                        Some(bp) => {
-                            bp.staves = bp.staves.max(p.staves);
-                            bp.measures.extend(p.measures);
+        for (input, sheet) in inputs.iter().zip(sheets) {
+            let sheet = sheet?;
+            let mut page = score::build(&sheet, &mut state);
+            if args.verbose {
+                for note in &page.notes {
+                    eprintln!("{}: {note}", input.display());
+                }
+            }
+            pages.push(report::Page {
+                name: input.file_name().map_or(String::new(), |s| s.to_string_lossy().into_owned()),
+                width: sheet.binary.width,
+                height: sheet.binary.height,
+                interline: sheet.scale.interline,
+                systems: sheet.systems.len(),
+                notes: std::mem::take(&mut page.notes),
+            });
+            if let Some(dir) = &args.debug {
+                let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("page");
+                write_debug(dir, stem, &sheet, &page)?;
+            }
+            match &mut book {
+                None => book = Some(page),
+                Some(b) => {
+                    for (i, p) in page.parts.into_iter().enumerate() {
+                        match b.parts.get_mut(i) {
+                            Some(bp) => {
+                                bp.staves = bp.staves.max(p.staves);
+                                bp.measures.extend(p.measures);
+                            }
+                            None => b.parts.push(p),
                         }
-                        None => b.parts.push(p),
                     }
                 }
             }

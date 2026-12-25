@@ -8,6 +8,7 @@ use crate::binary::{Bitmap, Component, Rect, components};
 use crate::classifier::classify;
 use crate::grid::System;
 use crate::heads::{Catalog, Head};
+use crate::par;
 use crate::scale::Scale;
 use crate::staff::Staff;
 use crate::stems::Stem;
@@ -291,9 +292,10 @@ pub fn recognize(residual: &Bitmap, staves: &[Staff], scale: &Scale) -> Vec<Symb
     let max_gap = 0.8 * il as f64;
     let gi = max_gap.ceil() as i32;
     let n = comps.len();
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for a in 0..n {
+    // Linked glyphs after each one.
+    let links = par::map(n, |a| {
         let fat = comps[a].bounds.grow(gi, gi);
+        let mut next = Vec::new();
         for b in a + 1..n {
             if comps[b].bounds.x > fat.right() {
                 break;
@@ -302,35 +304,40 @@ pub fn recognize(residual: &Bitmap, staves: &[Staff], scale: &Scale) -> Vec<Symb
                 continue;
             }
             if pixel_distance(&comps[a], &comps[b], max_gap) <= max_gap {
-                adj[a].push(b);
-                adj[b].push(a);
+                next.push(b);
             }
+        }
+        next
+    });
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (a, next) in links.into_iter().enumerate() {
+        for b in next {
+            adj[a].push(b);
+            adj[b].push(a);
         }
     }
     type Cand = (Vec<usize>, &'static str, f64, Rect, (f64, f64));
-    let mut cands: Vec<Cand> = Vec::new();
-    let eval = |idx: Vec<usize>, comps: &[Component], cands: &mut Vec<Cand>| {
+    let eval = |idx: &[usize]| -> Option<Cand> {
         let parts: Vec<&Component> = idx.iter().map(|&i| &comps[i]).collect();
         let g = Component::merge(&parts);
         if g.bounds.w > 6 * il || g.bounds.h > 8 * il {
-            return;
+            return None;
         }
         let ev = classify(&g, il);
-        if let Some(&(s, gr)) = ev.first()
-            && relevant(s)
-            && gr >= min_grade(s)
-            && plausible(s, &g.bounds, il as f64)
-        {
-            let n = g.pixels.len() as f64;
-            let c = (
-                g.pixels.iter().map(|p| p.0 as f64).sum::<f64>() / n,
-                g.pixels.iter().map(|p| p.1 as f64).sum::<f64>() / n,
-            );
-            cands.push((idx, s, gr, g.bounds, c));
+        let &(s, gr) = ev.first()?;
+        if !(relevant(s) && gr >= min_grade(s) && plausible(s, &g.bounds, il as f64)) {
+            return None;
         }
+        let n = g.pixels.len() as f64;
+        let c = (
+            g.pixels.iter().map(|p| p.0 as f64).sum::<f64>() / n,
+            g.pixels.iter().map(|p| p.1 as f64).sum::<f64>() / n,
+        );
+        Some((idx.to_vec(), s, gr, g.bounds, c))
     };
     // Clusters (connected sets), at most 7 parts (the heaviest), and all
     // their connected subsets (Audiveris GlyphCluster.decompose).
+    let mut groups: Vec<Vec<usize>> = Vec::new();
     let mut seen = vec![false; n];
     for start in 0..n {
         if seen[start] {
@@ -367,10 +374,14 @@ pub fn recognize(residual: &Bitmap, staves: &[Staff], scale: &Scale) -> Vec<Symb
                 q += 1;
             }
             if reach.len() == members.len() {
-                eval(members, &comps, &mut cands);
+                groups.push(members);
             }
         }
     }
+    let mut cands: Vec<Cand> = par::map(groups.len(), |i| eval(&groups[i]))
+        .into_iter()
+        .flatten()
+        .collect();
     // Prefer larger groups at equal quality, then grade; a compound dynamics
     // (fp, mf, sfz...) wins over its separate letters.
     let key = |c: &Cand| {

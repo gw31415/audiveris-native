@@ -111,7 +111,7 @@ LEGATO 2 の重みは Hugging Face で利用条件への同意が必要で、CPU
 | 平均 | 0.864 | 0.912 |
 
 （wr18 は Audiveris が 6 ページ中 1 ページを処理できませんでした。）
-処理時間は 300dpi の 1 ページで約 5 秒（1 スレッド）です。
+処理時間は 300dpi の 1 ページで約 0.7 秒です（4 コア。1 スレッドなら約 1 秒。`samples/real` の 3 ページを 300dpi 相当に拡大して計測、OCR なし）。CPU のコア数だけスレッドを使います（環境変数 `OMR_THREADS` で数を変えられます。結果は数によらず同じです）。
 
 コーパスの再現: OpenScore Lieder の `.mscx` を MuseScore で
 `mscore -r 300 -o NAME.png NAME.mscx`（`NAME-1.png, NAME-2.png, …` が出力される）とし、

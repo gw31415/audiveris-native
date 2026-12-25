@@ -2,6 +2,8 @@
 //! the residual image (staff lines, notes and symbols removed). Tesseract is
 //! run as an external program; without it no text is read.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use crate::binary::{Bitmap, Rect};
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -13,7 +15,13 @@ pub struct Word {
 
 /// `languages`: Tesseract language names, e.g. "eng" or "deu+eng".
 pub fn ocr(residual: &Bitmap, languages: &str) -> Vec<Word> {
-    let dir = std::env::temp_dir().join(format!("audiveris-native-ocr-{}", std::process::id()));
+    // One directory per call: pages are read at the same time.
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "audiveris-native-ocr-{}-{call}",
+        std::process::id()
+    ));
     if std::fs::create_dir_all(&dir).is_err() {
         return Vec::new();
     }
